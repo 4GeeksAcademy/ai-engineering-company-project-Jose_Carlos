@@ -309,6 +309,22 @@ Igual para los dos modelos, solo con datos de entrenamiento:
    por la recursión, por eso la banda se ensancha en 2025.
 3. La banda es el percentil 5-95 de los 500 escenarios (intervalo del 90%).
 
+### Evaluación técnica: ajuste, estabilidad y acción correctiva
+
+```sh
+uv run python scripts/evaluate_sales_forecast.py                  # CV temporal + curva de aprendizaje (solo train)
+uv run pytest tests/pipelines/test_sales_forecast_evaluation.py   # orden cronológico de los folds, sin fuga
+```
+
+Validación cruzada temporal de 5 folds (2019-2023, un año natural por fold) solo sobre el train.
+El Random Forest está **bien ajustado**: su error de entrenamiento queda en el ruido irreducible
+(≈2,9%), y su RMSE de validación es 4,66 ± 1,79% en los 5 folds y 3,91 ± 0,65% con 5 o más años de
+historia. La métrica principal es el **RMSE**, porque un error grande en temporada alta cuesta
+más que proporcionalmente. **Acción correctiva propuesta:** anclar la predicción a la media del año
+anterior × el índice estacional medio, en vez de al mismo mes del año anterior. En la CV baja el
+RMSE a 3,24 ± 0,33%. Todavía no está aplicada al modelo. Reporte completo, curva y evidencia en
+[data/eval/evaluation_report.md](data/eval/evaluation_report.md).
+
 ## Estado actual
 
 El proyecto esta preparado como entrega frontend seria y ordenada. La base resuelve presentacion, experiencia de usuario, validaciones y documentacion. La siguiente fase natural seria conectar esta interfaz con servicios reales de autenticacion, tracking y gestion operativa.
