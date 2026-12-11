@@ -8,3 +8,4 @@ Esta carpeta está pensada para almacenar **datos en bruto** (raw) relacionados 
 ## Contenido
 
 - `telemetry_YYYY-MM-DD.csv` — backup diario de `telemetry_events` que escribe `scripts/nightly_export.py` (hito 21): una fila por evento con `timestamp` en ese día UTC. Es para auditoría y recuperación; el pipeline lee de la base de datos, no de aquí. Lleva `user_id` y `session_id`, así que **no se versiona** (`.gitignore`). Se escribe una vez por día y nunca se sobrescribe.
+- `trackflow_sales.csv` — ingresos mensuales consolidados de TrackFlow, 2016-01 a 2025-12 (120 filas `consolidated`; columnas `month`, `revenue_eur`, `shipments_processed`, `avg_revenue_per_shipment_eur`, `market`). Dataset sintético y determinista del CONTEXT-13, sin PII; sí se versiona. Lo lee `scripts/sales_forecast.py` (hito 23).

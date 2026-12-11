@@ -152,6 +152,179 @@ Variables (todas con valor por defecto; ver [.env.example](.env.example)): `REDI
 `CELERY_TASK_TIME_LIMIT_SECONDS`, `CELERY_WORKER_CONCURRENCY` y `FLOWER_PORT`. El detalle está en
 [hito_22.md](hito_22.md).
 
+## Modelo de predicción de ventas (hito 23)
+
+¿Se pueden predecir los ingresos de los próximos meses a partir del histórico? Script:
+[scripts/sales_forecast.py](scripts/sales_forecast.py). Datos: `data/raw/trackflow_sales.csv`
+(120 meses `consolidated`, 2016-01 a 2025-12). Especificación: CONTEXT-13.
+
+```sh
+uv run python scripts/sales_forecast.py                       # entrena, evalúa y escribe data/eval/sales_forecast/
+uv run pytest tests/pipelines/test_sales_forecast.py          # split 8/2 y ausencia de fuga de datos
+```
+
+Salidas en `data/eval/sales_forecast/`: `metrics.json`, `forecast_test.csv` (predicción y banda
+mes a mes) y `forecast_test.png`.
+
+### Cómo se evalúa sin hacer trampa
+
+- **Split por fecha, sin barajar.** Entrenamiento: 2016-01 a 2023-12 (8 años, 96 meses).
+  Prueba: 2024-01 a 2025-12 (2 años, 24 meses). Nada de la prueba se usa para entrenar, elegir
+  hiperparámetros ni calcular la banda de variabilidad. Las pruebas unitarias lo comprueban:
+  si se cambian por completo los valores reales de 2024-2025, la predicción no se mueve.
+- **Predicción recursiva a 24 meses.** Desde diciembre de 2023 el modelo solo ve sus propias
+  predicciones, igual que pasará cuando Finanzas pida "los próximos 2 años". En 2025 se apoya en
+  lo que él mismo predijo para 2024, así que los errores se acumulan. Es más exigente que
+  predecir solo el mes siguiente con datos reales.
+- **Features causales.** Para el mes t solo se usan meses anteriores a t: crecimiento
+  interanual de los 3 meses anteriores, sus medias y desviación rodantes (3 y 12 meses),
+  crecimiento del último año cerrado (capta la alternancia 3%/9% del histórico), cuánto se
+  desvió el mismo mes del año anterior de su media, y el calendario (mes, nov-dic, febrero).
+  `shipments_processed` y `avg_revenue_per_shipment_eur` **no** son features: el ingreso es
+  prácticamente su producto y no se conocen hasta que termina el mes (sería darle la
+  respuesta al modelo).
+- **Objetivo = crecimiento interanual, no euros.** RF y XGBoost no saben extrapolar: no predicen
+  nada por encima del máximo que vieron al entrenar. Con un 6% de crecimiento anual,
+  2024-2025 queda por encima de casi todo el histórico. El modelo predice cuánto crece cada mes
+  respecto al mismo mes del año anterior y de ahí se reconstruyen los euros.
+- **Referencia ingenua.** Se compara con "mismo mes del año anterior × crecimiento medio". Si el
+  modelo no mejora esa regla, no aporta nada frente a una hoja de cálculo.
+
+### Resultados en los 2 años de prueba (2024-2025)
+
+Ingreso mensual medio en la prueba: **1 299 073 €**.
+
+| Métrica | Random Forest | XGBoost | Referencia ingenua |
+|---|---|---|---|
+| MSE (EUR²) | 2,48·10⁹ | 3,31·10⁹ | 3,52·10⁹ |
+| RMSE (€ y % del ingreso medio) | 49 760 € · 3,8% | 57 524 € · 4,4% | 59 336 € · 4,6% |
+| **MAPE (error medio por mes)** | **3,1%** (≈40 400 €) | 4,0% (≈50 800 €) | 3,7% |
+| R² | 0,915 | 0,887 | 0,880 |
+| Gini normalizado | 0,913 | 0,909 | 0,903 |
+| PSI predicción vs real | 0,25 | 1,32 | — |
+| Meses reales dentro de la banda del 90% | **92%** (22/24) | 62% (15/24) | — |
+| Error del total acumulado de 24 meses | −1,3% | −1,8% | — |
+| MAPE dentro de muestra (train) | 1,8% | 1,3% | — |
+| MAPE en validación cruzada temporal (solo train) | 3,3% | 4,6% | — |
+
+![Predicción vs real 2024-2025](data/eval/sales_forecast/forecast_test.png)
+
+**Para Finanzas, en una frase:** "Con el histórico hasta 2023 predijimos los 24 meses de 2024-2025
+sin mirar los datos reales. En promedio cada mes nos desviamos un 3,1% (unos 40 000 €), el total
+de los dos años quedó un 1,3% por debajo de lo real, y 22 de los 24 meses cayeron dentro del rango
+que dimos." El MAPE es la métrica principal porque se explica sola: un porcentaje de error por
+mes, en la misma unidad que el presupuesto. Va acompañado de la banda porque un único número
+esconde la incertidumbre: la banda va de unos −6%/+7% en los meses de 2024 a −10%/+9% en los de
+2025, porque cuanto más lejos se predice, más se acumulan los errores.
+
+**Advertencia honesta:** la mejora sobre la referencia ingenua es real pero modesta (3,1% frente a
+3,7% de MAPE). El negocio es muy regular, así que una regla simple ya acierta bastante. El valor
+del modelo está en ese ~15% menos de error y sobre todo en una banda de variabilidad calibrada.
+
+### Qué mide cada métrica
+
+- **MSE (Mean Squared Error).** La media del error al cuadrado, en EUR². Penaliza mucho los
+  errores grandes: un fallo de 100 000 € pesa 4 veces lo que uno de 50 000 €. Como EUR² no se lee
+  directamente, se reporta también su raíz (RMSE, en €) como % del ingreso mensual medio.
+- **R² (coeficiente de determinación; el "K2 Score" del ticket).** Qué fracción de la variación
+  mes a mes del ingreso explica el modelo. 1 = toda; 0 = lo mismo que predecir siempre la media
+  del periodo. 0,915 → explica el 91,5% de las subidas y bajadas de 2024-2025.
+- **Gini normalizado.** Si el modelo ordena los meses de mayor a menor ingreso igual que la
+  realidad (1 = orden perfecto, 0 = al azar). No mira los euros sino si distingue un febrero
+  normal de un mes atípicamente bajo, que es lo que pide el CEO. 0,91 en los dos modelos: los dos
+  capturan bien la estacionalidad.
+- **PSI (Population Stability Index).** Cuánto cambia una distribución respecto a otra de
+  referencia (< 0,10 estable, 0,10-0,25 cambio moderado, > 0,25 cambio significativo). Se usa dos
+  veces:
+  - *Predicción vs real en la prueba:* si las predicciones tienen la misma forma que los datos
+    reales. RF está en el límite (0,25). El 1,32 de XGBoost refleja que sus predicciones se
+    concentran en otros tramos que los reales (infraestima la primera mitad de cada año entre un
+    4% y un 8%, y sobreestima agosto-octubre de 2024 y mayo-julio de 2025). Con 24 meses y 5 tramos el PSI es volátil, así que se lee como señal y no
+    como veredicto.
+  - *Train (2016-2023) vs prueba (2024-2025), por variable:*
+
+    | Variable | PSI | Lectura |
+    |---|---|---|
+    | `revenue_eur` | 5,89 | Alto **por diseño**: con +6% anual, 2024-2025 cae entero en el tramo superior. Es la tendencia, no una anomalía. |
+    | `shipments_processed` | 4,15 | Igual: crece el volumen. |
+    | `avg_revenue_per_shipment_eur` | 0,48 | Cambio: el ingreso medio por envío sube de ~14,9 € a ~15,2 € (+2%). Vigilar, aunque con 24 meses es una señal débil. |
+    | Índice estacional (ingreso / media del año) | 0,03 | Estable: la estacionalidad de 2024-2025 es la misma de siempre. |
+    | Crecimiento interanual | 0,18 | Moderado: 2024 (+4%) y 2025 (+8%) siguen la alternancia, pero sin los extremos de 2017-2023. |
+
+    El dataset solo trae la fila `consolidated`, así que **no se puede medir** el cambio de mezcla
+    Los Ángeles / Zaragoza que menciona el CONTEXT-13. Para eso harían falta las filas `us` y `spain`.
+
+### Por qué un MSE bajo no basta por sí solo
+
+1. **Se puede conseguir memorizando.** Dentro del train el Random Forest tiene un MAPE del 1,8%;
+   con datos que no vio, 3,1%. XGBoost: 1,3% en train, 4,0% en prueba. Si solo se reportara el
+   error de entrenamiento, el peor de los dos modelos parecería el mejor. Por eso el error se mide
+   únicamente con meses que el modelo no vio.
+2. **No tiene escala propia.** 2,48·10⁹ EUR² no dice si es mucho o poco. Hay que compararlo con
+   el ingreso (RMSE = 3,8% del ingreso medio) y con una referencia (la regla ingenua da 3,52·10⁹;
+   el modelo es un 30% mejor en MSE, pero solo un 15% en MAPE).
+3. **No dice nada de la incertidumbre.** Los dos modelos tienen un MSE parecido, pero la banda de
+   XGBoost solo contiene el 62% de los meses reales cuando promete un 90%. Ofrecerle eso a
+   Finanzas sería venderle una seguridad que el modelo no tiene.
+4. **No dice nada del orden ni del sesgo.** Un MSE bajo puede convivir con un modelo que siempre
+   predice de menos (los dos infraestiman un 1-2% el total) o que confunde un febrero normal con
+   una caída. Para eso están el Gini y el error del total acumulado.
+5. **No detecta que el mundo haya cambiado.** El MSE se calcula a posteriori. El PSI avisa de si
+   los datos nuevos se parecen a los de entrenamiento (como el +2% del ingreso por envío).
+
+### Random Forest o XGBoost: elegimos Random Forest
+
+No es que uno sea "mejor" en general. Es que este caso tiene las características en las que RF
+es más fuerte:
+
+- **Pocos datos.** Hay 72 filas de entrenamiento (2018-2023; los dos primeros años se usan para
+  construir los lags). RF promedia cientos de árboles independientes entrenados con muestras
+  distintas: es robusto y apenas necesita ajuste. XGBoost construye árboles en serie corrigiendo
+  el error del anterior. Con muchos datos eso suele ganar, pero con 72 filas tiende a ajustarse
+  al ruido y depende mucho de los hiperparámetros, que no se pueden ajustar bien sin un conjunto
+  de validación que aquí casi no existe.
+- **La elección no depende del test.** En la validación cruzada temporal dentro del train (cada
+  año 2020-2023 predicho con los años anteriores), RF ya tenía menos error: 3,3% frente a 4,6%.
+  La prueba 2024-2025 lo confirma (3,1% frente a 4,0%) pero no es la razón de la elección.
+- **Banda calibrada.** Con el mismo método de banda para los dos, la de RF cubre el 92% de los
+  meses (promete un 90%) y la de XGBoost el 62%. Para un pronóstico financiero, que el rango sea
+  fiable importa tanto como el punto central.
+- **Limitación común.** Ninguno de los dos extrapola tendencias. Eso se resolvió prediciendo el
+  crecimiento interanual en lugar de los euros, igual para los dos.
+
+Con más historia (por ejemplo, datos semanales o por mercado) habría que repetir la comparación:
+ahí XGBoost bien regularizado podría pasar delante.
+
+### Cómo se calcula la banda de variabilidad
+
+Igual para los dos modelos, solo con datos de entrenamiento:
+
+1. Validación cruzada temporal sobre el train: los años 2020, 2021, 2022 y 2023 se predicen
+   cada uno con un modelo entrenado solo con los años anteriores. Se guardan esos 48 errores
+   (nunca los de dentro de muestra: el RF casi memoriza el train y la banda saldría irrealmente
+   estrecha).
+2. 500 escenarios Monte Carlo: a cada mes predicho se le suma un error tomado de esa lista, en
+   bloques de 12 meses consecutivos. Así, si el modelo se equivoca con el crecimiento de un año,
+   se equivoca en todos sus meses a la vez, como pasa en la realidad. Los errores se propagan solos
+   por la recursión, por eso la banda se ensancha en 2025.
+3. La banda es el percentil 5-95 de los 500 escenarios (intervalo del 90%).
+
+### Evaluación técnica: ajuste, estabilidad y acción correctiva
+
+```sh
+uv run python scripts/evaluate_sales_forecast.py                  # CV temporal + curva de aprendizaje (solo train)
+uv run pytest tests/pipelines/test_sales_forecast_evaluation.py   # orden cronológico de los folds, sin fuga
+```
+
+Validación cruzada temporal de 5 folds (2019-2023, un año natural por fold) solo sobre el train.
+El Random Forest está **bien ajustado**: su error de entrenamiento queda en el ruido irreducible
+(≈2,9%), y su RMSE de validación es 4,66 ± 1,79% en los 5 folds y 3,91 ± 0,65% con 5 o más años de
+historia. La métrica principal es el **RMSE**, porque un error grande en temporada alta cuesta
+más que proporcionalmente. **Acción correctiva propuesta:** anclar la predicción a la media del año
+anterior × el índice estacional medio, en vez de al mismo mes del año anterior. En la CV baja el
+RMSE a 3,24 ± 0,33%. Todavía no está aplicada al modelo. Reporte completo, curva y evidencia en
+[data/eval/evaluation_report.md](data/eval/evaluation_report.md).
+
 ## Estado actual
 
 El proyecto esta preparado como entrega frontend seria y ordenada. La base resuelve presentacion, experiencia de usuario, validaciones y documentacion. La siguiente fase natural seria conectar esta interfaz con servicios reales de autenticacion, tracking y gestion operativa.
