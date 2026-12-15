@@ -158,14 +158,21 @@ def generate_answer(question: str, context: list[dict[str, Any]], *, llm=None) -
     return answer
 
 
-def query(question: str) -> str:
-    """Pregunta en lenguaje natural → respuesta redactada por el modelo. Lo único que deben llamar
-    el endpoint, la UI o cualquier otro consumidor."""
+def validate_question(question: str | None) -> str:
+    """La pregunta limpia (sin espacios en los extremos), o ValueError si está vacía o es demasiado
+    larga. La comparten query() y el nodo receive_question del agente (data/pipelines/agent.py)."""
     question = (question or "").strip()
     if not question:
         raise ValueError("La pregunta está vacía")
     if len(question) > MAX_QUESTION_CHARS:
         raise ValueError(f"La pregunta supera los {MAX_QUESTION_CHARS} caracteres")
+    return question
+
+
+def query(question: str) -> str:
+    """Pregunta en lenguaje natural → respuesta redactada por el modelo. Lo único que deben llamar
+    el endpoint, la UI o cualquier otro consumidor."""
+    question = validate_question(question)
     return generate_answer(question, retrieve(question))
 
 
