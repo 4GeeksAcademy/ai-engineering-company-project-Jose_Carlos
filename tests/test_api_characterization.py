@@ -92,6 +92,8 @@ def test_openapi_exposes_current_routes_and_methods(client):
     paths = response.json()["paths"]
     assert {path: sorted(ops) for path, ops in paths.items()} == {
         "/": ["get"],
+        "/agent/query": ["post"],
+        "/agent/runs/{run_id}": ["get"],
         "/analyze": ["post"],
         "/api/incidents": ["get", "post"],
         "/api/incidents/duplicates": ["get"],
