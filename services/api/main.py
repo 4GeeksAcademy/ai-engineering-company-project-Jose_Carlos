@@ -17,11 +17,13 @@ from services.api.security import get_current_user
 from services.api.user_models import MessageResponse
 from services.database import create_db_and_tables
 from services import direct_stock_edit, telemetry
+from services.routers.agent import router as agent_router
 from services.routers.inventory import router as inventory_router
 from services.routers.knowledge import router as knowledge_router
 from services.routers.telemetry import router as telemetry_router
 from services.reporting import router as reporting_router
 from services.tasks.router import router as tasks_router, warm_up_task_queue
+from data.pipelines import agent as rag_agent
 import tempfile
 import csv, io
 import os
@@ -36,6 +38,10 @@ async def lifespan(app: FastAPI):
     # Cola de tareas (hito 22): abre ya las conexiones con Redis para que el primer 202 no las
     # pague. Solo conecta; FastAPI no programa ni ejecuta tareas (eso es del worker de Celery).
     warm_up_task_queue()
+    # Agente LangGraph (hito 25): compilar el grafo AL ARRANCAR. Un error estructural (arista a un
+    # nodo que no existe, nodo sin salida...) impide que la API arranque, en vez de aparecer en la
+    # primera pregunta de un usuario. También abre el SQLite de checkpoints.
+    rag_agent.get_agent()
     yield
 
 
@@ -150,6 +156,9 @@ app.include_router(reporting_router)
 app.include_router(tasks_router)
 # Asistente RAG (hito 24, CONTEXT-14): POST /knowledge/query para account managers. JWT.
 app.include_router(knowledge_router)
+# Agente RAG en LangGraph (hito 25): POST /agent/query y GET /agent/runs/{run_id}. Convive con
+# /knowledge/query y reutiliza las mismas funciones de data/pipelines/rag.py. JWT.
+app.include_router(agent_router)
 
 last_analysis = None
 

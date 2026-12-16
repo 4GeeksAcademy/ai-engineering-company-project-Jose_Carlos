@@ -22,6 +22,8 @@ __pycache__/
 # scripts/nightly_export.py: backup diario de telemetry_events (lleva user_id/session_id; override con NIGHTLY_EXPORT_DIR)
 /data/raw/telemetry_*.csv
 /data/raw/.telemetry_*.csv.tmp
+# data/pipelines/agent.py: checkpoints (y traces) de las corridas del agente LangGraph (override con AGENT_CHECKPOINTS_DB)
+/data/agent/
 
 # Dependencias de Node (website, backoffice y app Next.js)
 node_modules/

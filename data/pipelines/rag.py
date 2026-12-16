@@ -21,6 +21,7 @@ texto de los chunks ni las puntuaciones de Qdrant (solo se registran en el log d
 from __future__ import annotations
 
 import argparse
+import json
 import logging
 from typing import Any
 
@@ -113,8 +114,17 @@ EMPTY_CONTEXT = ("(vacío: la búsqueda no encontró ningún fragmento de la bas
                  "similitud suficiente para esta pregunta)")
 
 
-def format_context(context: list[dict[str, Any]]) -> str:
-    """Los chunks recuperados, numerados y con su origen, para que el modelo pueda citar la fuente."""
+NOT_CONSULTED_CONTEXT = ("(no consultado: el agente decidió que esta pregunta se responde solo con "
+                         "DATOS EN TIEMPO REAL; no apliques la regla 3 a este contexto)")
+
+
+def format_context(context: list[dict[str, Any]] | None) -> str:
+    """Los chunks recuperados, numerados y con su origen, para que el modelo pueda citar la fuente.
+
+    `None` = la base de conocimiento no se consultó (el agente del hito 26 solo usó tools).
+    """
+    if context is None:
+        return NOT_CONSULTED_CONTEXT
     if not context:
         return EMPTY_CONTEXT
     return "\n\n".join(
@@ -124,17 +134,52 @@ def format_context(context: list[dict[str, Any]]) -> str:
     )
 
 
-def build_messages(question: str, context: list[dict[str, Any]]) -> list[dict[str, str]]:
-    """Los mensajes para el modelo de chat: instrucciones (system) + contexto y pregunta (user)."""
-    user = f"CONTEXTO:\n{format_context(context)}\n\nPREGUNTA DEL ACCOUNT MANAGER:\n{question.strip()}"
-    return [{"role": "system", "content": SYSTEM_PROMPT}, {"role": "user", "content": user}]
+TOOLS_PROMPT = """
+
+Datos en tiempo real (solo cuando el mensaje incluye DATOS EN TIEMPO REAL):
+7. Además del CONTEXTO puedes recibir datos leídos AHORA MISMO del gestor de incidencias o del \
+inventario de TrackFlow. Son la única fuente válida para el estado de una incidencia o el stock de un \
+producto: copia ids, estados, cantidades y almacenes tal cual. Traduce los estados: open = abierta, \
+in_progress = en curso, resolved = resuelta, discarded = descartada. Almacenes: LA = Los Ángeles, \
+ZGZ = Zaragoza.
+8. Si hay AVISOS, incluye cada uno en la respuesta con el mismo sentido. Nunca supongas el estado de \
+una incidencia ni el stock de un producto que no aparezca en los datos.
+9. En la línea «Fuente: …» añade «Gestor de incidencias» o «Inventario» si usaste esos datos."""
+
+
+def format_tools(tools: dict[str, Any]) -> str:
+    """Los resultados de las tools (en JSON, tal cual) y los avisos de fallback, para el prompt."""
+    results = tools.get("results") or []
+    notices = tools.get("notices") or []
+    parts = [f"[{result['tool']}] entrada={json.dumps(result['input'], ensure_ascii=False)}\n"
+             f"{json.dumps(result['output'], ensure_ascii=False, indent=1)}" for result in results]
+    text = "\n\n".join(parts) if parts else "(ninguna consulta en tiempo real devolvió datos)"
+    if notices:
+        text += "\n\nAVISOS (inclúyelos en la respuesta):\n" + "\n".join(f"- {notice}" for notice in notices)
+    return text
+
+
+def build_messages(question: str, context: list[dict[str, Any]] | None,
+                   tools: dict[str, Any] | None = None) -> list[dict[str, str]]:
+    """Los mensajes para el modelo de chat: instrucciones (system) + contexto y pregunta (user).
+
+    `tools` (hito 26): {"results": [ToolResult con status ok], "notices": [avisos de fallback]}.
+    Sin `tools`, los mensajes son exactamente los del hito 24.
+    """
+    system = SYSTEM_PROMPT + (TOOLS_PROMPT if tools is not None else "")
+    user = f"CONTEXTO:\n{format_context(context)}\n\n"
+    if tools is not None:
+        user += f"DATOS EN TIEMPO REAL:\n{format_tools(tools)}\n\n"
+    user += f"PREGUNTA DEL ACCOUNT MANAGER:\n{question.strip()}"
+    return [{"role": "system", "content": system}, {"role": "user", "content": user}]
 
 
 # ---------------------------------------------------------------------------
 # 3. Generar
 # ---------------------------------------------------------------------------
 
-def generate_answer(question: str, context: list[dict[str, Any]], *, llm=None) -> str:
+def generate_answer(question: str, context: list[dict[str, Any]] | None, *,
+                    tools: dict[str, Any] | None = None, llm=None) -> str:
     """Redacta la respuesta con el LLM de generación a partir de la pregunta y el contexto.
 
     Se llama también con el contexto vacío: así es el modelo quien responde, con honestidad, que
@@ -147,7 +192,7 @@ def generate_answer(question: str, context: list[dict[str, Any]], *, llm=None) -
     try:
         completion = llm.chat.completions.create(
             model=settings.generation_model,
-            messages=build_messages(question, context),
+            messages=build_messages(question, context, tools),
             temperature=0.1,   # bajo: queremos que repita los datos, no que sea creativo
         )
     except Exception as error:  # noqa: BLE001 - red, clave inválida, modelo inexistente...
@@ -158,14 +203,21 @@ def generate_answer(question: str, context: list[dict[str, Any]], *, llm=None) -
     return answer
 
 
-def query(question: str) -> str:
-    """Pregunta en lenguaje natural → respuesta redactada por el modelo. Lo único que deben llamar
-    el endpoint, la UI o cualquier otro consumidor."""
+def validate_question(question: str | None) -> str:
+    """La pregunta limpia (sin espacios en los extremos), o ValueError si está vacía o es demasiado
+    larga. La comparten query() y el nodo receive_question del agente (data/pipelines/agent.py)."""
     question = (question or "").strip()
     if not question:
         raise ValueError("La pregunta está vacía")
     if len(question) > MAX_QUESTION_CHARS:
         raise ValueError(f"La pregunta supera los {MAX_QUESTION_CHARS} caracteres")
+    return question
+
+
+def query(question: str) -> str:
+    """Pregunta en lenguaje natural → respuesta redactada por el modelo. Lo único que deben llamar
+    el endpoint, la UI o cualquier otro consumidor."""
+    question = validate_question(question)
     return generate_answer(question, retrieve(question))
 
 

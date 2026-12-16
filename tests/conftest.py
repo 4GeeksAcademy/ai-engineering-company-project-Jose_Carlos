@@ -39,6 +39,10 @@ os.environ["RAG_GENERATION_MODEL"] = ""
 os.environ["RAG_LLM_BASE_URL"] = ""
 os.environ["RAG_LLM_API_KEY"] = ""
 os.environ["RAG_MIN_SCORE"] = ""
+# Agente LangGraph (hito 25): checkpoints en memoria (nunca data/agent/checkpoints.sqlite) y nada
+# se envía a LangSmith aunque el .env local active el tracing.
+os.environ["AGENT_CHECKPOINTS_DB"] = ":memory:"
+os.environ["LANGSMITH_TRACING"] = "false"
 
 import services.api.main as main  # noqa: E402
 from services.api import email_service, security, store, user_service  # noqa: E402

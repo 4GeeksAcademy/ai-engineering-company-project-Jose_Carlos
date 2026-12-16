@@ -67,6 +67,9 @@ COPY data/pipelines/ data/pipelines/
 # Asistente RAG (hito 24): indexación y los documentos que indexa `python -m data.process.rag`.
 COPY data/process/ data/process/
 COPY docs/company-knowledge-base/ docs/company-knowledge-base/
+# Agente LangGraph (hito 25): compilar el grafo DURANTE el build. Si su estructura está rota
+# (arista a un nodo inexistente, nodo sin salida...), `docker build` falla aquí y no en producción.
+RUN python -m data.pipelines.agent --check
 # Esquemas de telemetría: la API valida con ellos sus eventos y los del backoffice.
 COPY event-schemas.json event-schemas.json
 # CSV histórico, para poder ejecutar scripts/seed_incidents.py dentro del contenedor.
