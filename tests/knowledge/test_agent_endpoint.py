@@ -7,21 +7,23 @@ prueba el contrato HTTP (respuesta, trace y errores), no la calidad del RAG.
 import pytest
 
 from data.pipelines import agent
+from data.pipelines.agent_router import RoutePlan
 
 CHUNK = {"source_document": "returns-policy", "chunk_index": 1, "section": "Política de Devoluciones > Ventana",
          "text": "TEXTO-DEL-CHUNK-QUE-NO-DEBE-SALIR", "score": 0.6}
 ANSWER = "La ventana estándar es de 30 días desde la entrega.\nFuente: Política de Devoluciones"
 
 
-def use_graph(monkeypatch, *, retrieve_fn=lambda q: [CHUNK], generate_fn=lambda q, c: ANSWER):
-    graph = agent.build_graph(checkpointer=agent.open_checkpointer(":memory:"),
-                              retrieve_fn=retrieve_fn, generate_fn=generate_fn)
+def use_graph(monkeypatch, *, retrieve_fn=lambda q: [CHUNK], generate_fn=lambda q, c, **kwargs: ANSWER,
+              router_fn=lambda q: RoutePlan(use_rag=True), tool_fns=None):
+    graph = agent.build_graph(checkpointer=agent.open_checkpointer(":memory:"), retrieve_fn=retrieve_fn,
+                              generate_fn=generate_fn, router_fn=router_fn, tool_fns=tool_fns)
     monkeypatch.setattr(agent, "get_agent", lambda: graph)
     return graph
 
 
 def raises(error):
-    def function(*args):
+    def function(*args, **kwargs):
         raise error
     return function
 
@@ -33,7 +35,8 @@ def test_returns_the_answer_the_run_id_and_the_trace(client, monkeypatch):
     body = response.json()
     assert body["answer"] == ANSWER
     assert body["trace"]["run_id"] == body["run_id"]
-    assert body["trace"]["nodes"] == ["receive_question", "retrieve", "generate_answer"]
+    assert body["trace"]["nodes"] == ["receive_question", "route_question", "retrieve", "generate_answer"]
+    assert body["trace"]["sources"] == ["retrieve"]
     assert "TEXTO-DEL-CHUNK" not in response.text     # el texto de los chunks no sale
 
 
@@ -94,3 +97,27 @@ def test_a_crash_outside_the_nodes_is_a_clear_500(client, monkeypatch):
     response = client.post("/agent/query", json={"question": "¿SLA?"})
     assert response.status_code == 500
     assert response.json() == {"detail": {"message": "El agente no pudo ejecutarse; inténtalo de nuevo más tarde"}}
+
+
+def test_a_failing_tool_is_not_an_http_error_but_an_honest_answer(client, monkeypatch):
+    """Hito 26: si el gestor de incidencias no responde, la corrida pasa por tool_fallback y es un 200."""
+    from functools import partial
+
+    from data.pipelines import agent_tools
+
+    prompts = []
+
+    def generate(question, context, *, tools=None):
+        prompts.append(tools)
+        return "No pude confirmar el estado de la incidencia 7 ahora mismo."
+
+    use_graph(monkeypatch, generate_fn=generate, router_fn=lambda q: RoutePlan(incident_id=7),
+              tool_fns={agent.GET_INCIDENT: partial(agent_tools.get_incident,
+                                                    read_incident=raises(ConnectionError("TinyDB bloqueado")))})
+    response = client.post("/agent/query", json={"question": "¿En qué estado está la incidencia 7?"})
+    assert response.status_code == 200
+    body = response.json()
+    assert body["trace"]["sources"] == ["get_incident"]
+    assert body["trace"]["nodes"][-2:] == ["tool_fallback", "generate_answer"]
+    assert prompts[0]["results"] == [] and "No pude confirmar" in prompts[0]["notices"][0]
+    assert "TinyDB bloqueado" not in response.text

@@ -5,6 +5,9 @@
     GET  /agent/runs/{id}    el trace guardado de esa corrida (qué nodos, en qué orden, qué produjo cada uno)
 
 - Convive con POST /knowledge/query (hito 24), que sigue llamando a rag.query() directamente.
+- Hito 26: el grafo decide solo si usa el RAG, las tools (incidencias, inventario) o ambos; el trace
+  lo dice en `route` (la decisión) y `sources` (lo consultado, en orden). Una tool que falla NO es un
+  error HTTP: la corrida pasa por tool_fallback y responde 200 con un aviso honesto en `answer`.
 - El router NO tiene lógica de negocio: invoca el grafo (agent.run) y traduce su resultado a HTTP.
   Validar la pregunta, buscar, generar y clasificar los fallos es trabajo de los nodos.
 - Si un nodo falla, la respuesta es un error claro con el run_id y el nodo, para poder abrir su

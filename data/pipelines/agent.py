@@ -1,30 +1,31 @@
-"""El asistente RAG de TrackFlow como grafo de LangGraph (hito 25).
+"""El asistente de TrackFlow como grafo de LangGraph: RAG + tools en tiempo real (hitos 25 y 26).
 
     uv run python -m data.pipelines.agent --check                      # compila y dibuja el grafo
-    uv run python -m data.pipelines.agent "¿Cuál es la ventana de devolución estándar?"
+    uv run python -m data.pipelines.agent "¿En qué estado está la incidencia 42?"
     uv run python -m data.pipelines.agent --trace <run_id>             # trace de una corrida guardada
 
-No reescribe el RAG: orquesta las piezas que ya existían en data/pipelines/rag.py para que cada
-etapa deje de ser una «caja negra» y quede registrada.
+No reescribe nada: orquesta las piezas que ya existían (data/pipelines/rag.py para el RAG, la capa de
+servicio de incidencias e inventario para las tools) y deja registrada cada etapa.
 
-    START ─► receive_question ──valid──► retrieve ──retrieved──► generate_answer ─► END
-                    │                        │
-                    └──────failed──► END ◄───┘failed
+    START ─► receive_question ─valid─► route_question ─┬─► retrieve ───────────┐
+                   │ failed                            ├─► get_incident ───────┤  (en este orden, solo
+                   ▼                                   ├─► list_incidents ─────┤   las que el plan pide)
+                  END                                  ├─► get_product_stock ──┤
+                                                       └─► generate_answer ◄───┘
+                                                    tool falla/no encuentra ─► tool_fallback ─► (siguiente)
 
-* receive_question  valida y limpia la pregunta            (rag.validate_question)
-* retrieve          busca en Qdrant los chunks relevantes  (rag.retrieve)
-* generate_answer   redacta la respuesta con ese contexto  (rag.generate_answer)
+* receive_question   valida y limpia la pregunta                       (rag.validate_question)
+* route_question     decide qué fuentes hacen falta: RAG, tools o ambos (agent_router.plan_route, un LLM)
+* retrieve           busca en la base de conocimiento                  (rag.retrieve)
+* get_incident       estado actual de UNA incidencia                   (agent_tools, gestor de incidencias)
+* list_incidents     incidencias que cumplen unos filtros              (agent_tools, gestor de incidencias)
+* get_product_stock  stock actual de un producto                       (agent_tools, inventario)
+* tool_fallback      ruta de recuperación: convierte el fallo de una tool en un aviso honesto
+* generate_answer    redacta la respuesta con todo lo anterior         (rag.generate_answer)
 
-Las tres reglas del tech lead, y dónde se cumplen:
-
-1. Compilar antes de ejecutar: build_graph() devuelve el grafo YA compilado (compile() valida la
-   estructura: nodos inexistentes, nodos sin salida, entradas sin camino...). La API lo compila al
-   arrancar (lifespan de services/api/main.py) y `--check` lo compila sin ejecutar nada.
-2. Estado mínimo y explícito: AgentState tiene 4 claves (question, context, answer, error).
-   Ni historial de conversación ni mensajes: cada corrida es una pregunta independiente.
-3. Cada corrida deja un trace consultable: un checkpointer guarda el estado tras CADA nodo
-   (durability="sync"), y get_trace() reconstruye a partir de esos checkpoints qué nodos se
-   ejecutaron, en qué orden, qué produjo cada uno y cuánto tardó.
+Reglas (hito 25): compilar antes de ejecutar, estado mínimo y explícito, trace consultable por corrida.
+Reglas (hito 26): las tools leen de los servicios reales y solo leen, tienen timeout, y si fallan la
+corrida NO se rompe: pasa por tool_fallback y el modelo dice honestamente qué no pudo confirmar.
 """
 
 from __future__ import annotations
@@ -32,6 +33,7 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import operator
 import os
 import sqlite3
 import time
@@ -40,11 +42,12 @@ from dataclasses import dataclass
 from datetime import datetime
 from functools import lru_cache, wraps
 from pathlib import Path
-from typing import Any, Callable, Literal, TypedDict
+from typing import Annotated, Any, Callable, Literal, TypedDict
 
 from langgraph.graph import END, START, StateGraph
 
-from data.pipelines import rag
+from data.pipelines import agent_router, agent_tools, rag
+from data.pipelines.agent_tools import GET_INCIDENT, GET_PRODUCT_STOCK, LIST_INCIDENTS, TOOLS
 from data.process import rag as process
 from data.process.rag import RagConfigError
 
@@ -54,9 +57,12 @@ GRAPH_NAME = "trackflow_rag_agent"
 
 # Nombres de los nodos: constantes para que las aristas, los tests y el trace usen el mismo texto.
 RECEIVE_QUESTION = "receive_question"
+ROUTE_QUESTION = "route_question"
 RETRIEVE = "retrieve"
+TOOL_FALLBACK = "tool_fallback"
 GENERATE_ANSWER = "generate_answer"
-NODES = (RECEIVE_QUESTION, RETRIEVE, GENERATE_ANSWER)
+NODES = (RECEIVE_QUESTION, ROUTE_QUESTION, RETRIEVE, *TOOLS, TOOL_FALLBACK, GENERATE_ANSWER)
+SOURCE_NODES = (RETRIEVE, *TOOLS)       # los nodos que CONSULTAN una fuente (para el trace)
 
 DEFAULT_CHECKPOINTS_DB = process.REPO_ROOT / "data" / "agent" / "checkpoints.sqlite"
 
@@ -77,13 +83,18 @@ class AgentError(TypedDict):
 
 class AgentState(TypedDict, total=False):
     question: str                     # entrada; receive_question la deja limpia
-    context: list[dict[str, Any]]     # salida de retrieve: payload + score de cada chunk
-    answer: str                       # salida de generate_answer: el texto que verá el usuario
-    error: AgentError                 # solo si un nodo falló; las aristas lo miran para ir a END
+    plan: dict[str, Any]              # route_question: RoutePlan + "source" (llm | default)
+    context: list[dict[str, Any]]     # retrieve: payload + score de cada chunk
+    # Annotated[..., operator.add] = reducer «añadir»: cada tool AÑADE su resultado a la lista en vez
+    # de sustituirla. Sin él, la segunda tool borraría el resultado de la primera.
+    tool_results: Annotated[list[dict[str, Any]], operator.add]   # un ToolResult por tool ejecutada
+    notices: Annotated[list[str], operator.add]                   # tool_fallback: avisos honestos
+    answer: str                       # generate_answer: el texto que verá el usuario
+    error: AgentError                 # solo si un nodo falló sin recuperación posible
 
 
 # ---------------------------------------------------------------------------
-# 2. Los nodos: cada uno llama a UNA función del RAG y devuelve solo las claves que cambia
+# 2. Fallos de nodo (los que SÍ terminan la corrida: pregunta inválida, RAG caído, LLM caído)
 # ---------------------------------------------------------------------------
 
 USER_MESSAGES: dict[ErrorKind, str] = {
@@ -111,11 +122,7 @@ def _classify(node: str, error: Exception) -> AgentError:
 
 
 def _records_failures(node: str):
-    """Decorador: si el nodo lanza una excepción, la convierte en `{"error": ...}` en el estado.
-
-    Así un fallo no rompe el grafo a medias: queda registrado en el checkpoint del nodo que falló
-    (se ve en el trace) y la arista condicional siguiente lleva la corrida a END.
-    """
+    """Decorador: si el nodo lanza una excepción, la convierte en `{"error": ...}` en el estado."""
     def decorator(function: Callable[[AgentState], dict]) -> Callable[[AgentState], dict]:
         @wraps(function)
         def wrapper(state: AgentState) -> dict:
@@ -131,61 +138,167 @@ def _records_failures(node: str):
 
 
 # ---------------------------------------------------------------------------
-# 3. Las aristas condicionales: leen el estado y devuelven el NOMBRE de la salida
+# 3. La ruta de recuperación de las tools: un fallo → un aviso honesto, nunca un dato inventado
+# ---------------------------------------------------------------------------
+
+def fallback_notice(result: dict[str, Any]) -> str:
+    """El aviso que el modelo DEBE incluir cuando una tool no trajo el dato."""
+    tool, status, args = result["tool"], result["status"], result.get("input") or {}
+    if tool == GET_INCIDENT:
+        if status == "not_found":
+            return f"No existe ninguna incidencia con el id {args.get('incident_id')} en el gestor de incidencias."
+        return (f"No pude confirmar el estado de la incidencia {args.get('incident_id')} ahora mismo: "
+                "el gestor de incidencias no respondió.")
+    if tool == LIST_INCIDENTS:
+        return "No pude consultar las incidencias ahora mismo: el gestor de incidencias no respondió."
+    if status == "not_found":
+        return f"No encuentro ningún producto que coincida con «{args.get('product')}» en el inventario."
+    return f"No pude confirmar el stock de «{args.get('product')}» ahora mismo: el inventario no respondió."
+
+
+# ---------------------------------------------------------------------------
+# 4. Las aristas condicionales: leen el estado y devuelven el NOMBRE de la salida
 # ---------------------------------------------------------------------------
 
 def route_after_question(state: AgentState) -> Literal["valid", "failed"]:
-    """Pregunta válida → buscar. Pregunta vacía o demasiado larga → terminar sin gastar nada."""
+    """Pregunta válida → enrutar. Pregunta vacía o demasiado larga → terminar sin gastar nada."""
     return "failed" if state.get("error") else "valid"
 
 
-def route_after_retrieve(state: AgentState) -> Literal["retrieved", "failed"]:
-    """La búsqueda terminó (aunque no encontrara nada) → generar. La búsqueda falló → terminar.
+def next_step(state: AgentState) -> str:
+    """El siguiente paso del plan que aún no se ha hecho. Orden fijo: RAG, tools, generar.
 
-    Con 0 chunks también se genera: la regla del hito 24 es que la respuesta SIEMPRE la redacta el
-    modelo, que con el contexto vacío dice con honestidad que no tiene esa información.
+    «Hecho» se deduce del propio estado: `context` existe si retrieve ya corrió, y cada tool deja
+    su resultado en `tool_results`. Así no hace falta guardar un contador aparte.
     """
-    return "failed" if state.get("error") else "retrieved"
+    plan = state.get("plan") or {}
+    done = {result["tool"] for result in state.get("tool_results", [])}
+    if plan.get("use_rag") and "context" not in state:
+        return RETRIEVE
+    if plan.get("incident_id") and GET_INCIDENT not in done:
+        return GET_INCIDENT
+    if plan.get("incident_filters") is not None and LIST_INCIDENTS not in done:
+        return LIST_INCIDENTS
+    if plan.get("product") and GET_PRODUCT_STOCK not in done:
+        return GET_PRODUCT_STOCK
+    return GENERATE_ANSWER
+
+
+def route_after_retrieve(state: AgentState) -> str:
+    """Si la base de conocimiento falló, se termina con error (como en el hito 25); si no, sigue el plan."""
+    return "failed" if state.get("error") else next_step(state)
+
+
+def route_after_tool(state: AgentState) -> str:
+    """La última tool trajo datos → sigue el plan. No los trajo (fallo, timeout, no existe) → recuperar."""
+    last = state["tool_results"][-1]
+    return "recover" if last["status"] != "ok" else next_step(state)
 
 
 # ---------------------------------------------------------------------------
-# 4. Construir y COMPILAR el grafo
+# 5. Construir y COMPILAR el grafo
 # ---------------------------------------------------------------------------
 
 RetrieveFn = Callable[[str], list[dict[str, Any]]]
-GenerateFn = Callable[[str, list[dict[str, Any]]], str]
+GenerateFn = Callable[..., str]           # (question, context, *, tools) -> str
+RouterFn = Callable[[str], "agent_router.RoutePlan"]
+ToolFn = Callable[[dict[str, Any]], "agent_tools.ToolResult"]
+
+DEFAULT_TOOL_FNS: dict[str, ToolFn] = {
+    GET_INCIDENT: agent_tools.get_incident,
+    LIST_INCIDENTS: agent_tools.list_incidents,
+    GET_PRODUCT_STOCK: agent_tools.get_product_stock,
+}
+
+# Qué argumentos recibe cada tool, sacados del plan del enrutador.
+TOOL_ARGS: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] = {
+    GET_INCIDENT: lambda plan: {"incident_id": plan["incident_id"]},
+    LIST_INCIDENTS: lambda plan: dict(plan["incident_filters"]),
+    GET_PRODUCT_STOCK: lambda plan: {"product": plan["product"]},
+}
+
+# El orden fijo de los pasos. next_step() nunca vuelve atrás, así que cada nodo solo puede ir a los
+# pasos que tiene DETRÁS: cada path_map declara exactamente esos (compile() los valida y el diagrama
+# no dibuja caminos imposibles, como get_incident → get_incident).
+STEP_ORDER = (RETRIEVE, GET_INCIDENT, LIST_INCIDENTS, GET_PRODUCT_STOCK, GENERATE_ANSWER)
+
+
+def steps_after(node: str | None) -> dict[str, str]:
+    """path_map con los pasos posteriores a `node` (todos si es None)."""
+    later = STEP_ORDER if node is None else STEP_ORDER[STEP_ORDER.index(node) + 1:]
+    return {step: step for step in later}
 
 
 def build_graph(*, checkpointer=None, retrieve_fn: RetrieveFn | None = None,
-                generate_fn: GenerateFn | None = None):
+                generate_fn: GenerateFn | None = None, router_fn: RouterFn | None = None,
+                tool_fns: dict[str, ToolFn] | None = None):
     """Declara nodos y aristas y devuelve el grafo compilado (listo para invoke/stream).
 
-    `retrieve_fn` y `generate_fn` permiten inyectar dobles en los tests (un Qdrant en memoria, un
-    LLM falso). Por defecto son rag.retrieve y rag.generate_answer, buscadas al ejecutar el nodo.
+    Todo es inyectable para los tests: `retrieve_fn`, `generate_fn`, `router_fn` y `tool_fns`
+    (por nombre de tool). Por defecto, las funciones reales de rag.py, agent_router y agent_tools.
     """
+    tools = {**DEFAULT_TOOL_FNS, **(tool_fns or {})}
 
     @_records_failures(RECEIVE_QUESTION)
     def receive_question(state: AgentState) -> dict:
         return {"question": rag.validate_question(state.get("question"))}
 
+    def route_question(state: AgentState) -> dict:
+        # Sin decorador: un fallo del enrutador NO es un error de la corrida. Ruta de recuperación:
+        # el plan por defecto (solo RAG), marcado con source="default" para que se vea en el trace.
+        try:
+            plan = (router_fn or agent_router.plan_route)(state["question"])
+            return {"plan": {**plan.model_dump(mode="json"), "source": "llm"}}
+        except Exception as error:  # noqa: BLE001
+            logger.warning("agent_router_failed exception=%s detail=%s", type(error).__name__, error)
+            default = agent_router.RoutePlan(use_rag=True, reason="plan por defecto: el enrutador falló")
+            return {"plan": {**default.model_dump(mode="json"), "source": "default",
+                             "router_exception": type(error).__name__}}
+
     @_records_failures(RETRIEVE)
     def retrieve(state: AgentState) -> dict:
         return {"context": (retrieve_fn or rag.retrieve)(state["question"])}
 
+    def tool_node(name: str):
+        def node(state: AgentState) -> dict:
+            # Las tools nunca lanzan: devuelven un ToolResult con su status (ok, not_found, ...).
+            result = tools[name](TOOL_ARGS[name](state["plan"]))
+            return {"tool_results": [result.model_dump(mode="json")]}
+        node.__name__ = name
+        return node
+
+    def tool_fallback(state: AgentState) -> dict:
+        return {"notices": [fallback_notice(state["tool_results"][-1])]}
+
     @_records_failures(GENERATE_ANSWER)
     def generate_answer(state: AgentState) -> dict:
-        return {"answer": (generate_fn or rag.generate_answer)(state["question"], state.get("context", []))}
+        plan = state.get("plan") or {}
+        # None = no se consultó la base de conocimiento (el prompt lo dice); [] = se consultó y no había nada.
+        context = state.get("context", []) if plan.get("use_rag", True) else None
+        used_tools = bool(state.get("tool_results"))
+        tool_data = {
+            "results": [result for result in state.get("tool_results", []) if result["status"] == "ok"],
+            "notices": state.get("notices", []),
+        } if used_tools else None
+        return {"answer": (generate_fn or rag.generate_answer)(state["question"], context, tools=tool_data)}
 
     graph = StateGraph(AgentState)
     graph.add_node(RECEIVE_QUESTION, receive_question)
+    graph.add_node(ROUTE_QUESTION, route_question)
     graph.add_node(RETRIEVE, retrieve)
+    for name in TOOLS:
+        graph.add_node(name, tool_node(name))
+    graph.add_node(TOOL_FALLBACK, tool_fallback)
     graph.add_node(GENERATE_ANSWER, generate_answer)
 
     graph.add_edge(START, RECEIVE_QUESTION)
-    # El tercer argumento (path_map) declara TODAS las salidas posibles: compile() comprueba que
-    # cada destino existe y el diagrama muestra las ramas aunque el grafo no se haya ejecutado.
-    graph.add_conditional_edges(RECEIVE_QUESTION, route_after_question, {"valid": RETRIEVE, "failed": END})
-    graph.add_conditional_edges(RETRIEVE, route_after_retrieve, {"retrieved": GENERATE_ANSWER, "failed": END})
+    graph.add_conditional_edges(RECEIVE_QUESTION, route_after_question, {"valid": ROUTE_QUESTION, "failed": END})
+    graph.add_conditional_edges(ROUTE_QUESTION, next_step, steps_after(None))
+    graph.add_conditional_edges(RETRIEVE, route_after_retrieve, {**steps_after(RETRIEVE), "failed": END})
+    for name in TOOLS:
+        graph.add_conditional_edges(name, route_after_tool, {**steps_after(name), "recover": TOOL_FALLBACK})
+    # Tras recuperar, se sigue con lo que quede del plan (lo que hay detrás de la PRIMERA tool).
+    graph.add_conditional_edges(TOOL_FALLBACK, next_step, steps_after(GET_INCIDENT))
     graph.add_edge(GENERATE_ANSWER, END)
 
     # compile() valida la estructura y lanza ValueError si algo no cuadra. Sin compilar no hay invoke().
@@ -217,7 +330,7 @@ def get_agent():
 
 
 # ---------------------------------------------------------------------------
-# 5. Ejecutar y trazar
+# 6. Ejecutar y trazar
 # ---------------------------------------------------------------------------
 
 @dataclass(frozen=True)
@@ -248,9 +361,26 @@ def run(question: str, *, agent=None) -> AgentRun:
     # durability="sync": cada checkpoint se escribe ANTES de empezar el siguiente nodo.
     final: AgentState = agent.invoke({"question": question}, config, durability="sync")
     trace = get_trace(run_id, agent=agent)
-    logger.info("agent_run run_id=%s status=%s nodes=%s ms=%.0f", run_id, trace["status"],
-                trace["nodes"], (time.perf_counter() - started) * 1000)
+    logger.info("agent_run run_id=%s status=%s sources=%s nodes=%s ms=%.0f", run_id, trace["status"],
+                trace["sources"], trace["nodes"], (time.perf_counter() - started) * 1000)
     return AgentRun(run_id=run_id, answer=final.get("answer"), error=final.get("error"), trace=trace)
+
+
+def _tool_summary(result: dict[str, Any]) -> dict[str, Any]:
+    """Lo esencial de un ToolResult para el trace: estado, entrada y el dato clave (sin textos largos)."""
+    summary = {key: result.get(key) for key in ("tool", "input", "status", "exception", "duration_ms")}
+    output = result.get("output")
+    if output is None:
+        return summary
+    if result["tool"] == GET_INCIDENT:
+        summary["result"] = {key: output.get(key) for key in ("id", "status", "category", "branch", "updated_at")}
+    elif result["tool"] == LIST_INCIDENTS:
+        summary["result"] = {"total": output["total"], "by_status": output["by_status"],
+                             "ids": [incident["id"] for incident in output["incidents"]]}
+    else:
+        summary["result"] = [{key: product[key] for key in ("sku", "name", "current_stock", "stock_by_warehouse")}
+                             for product in output["products"]]
+    return summary
 
 
 def summarize_update(update: dict[str, Any] | None) -> dict[str, Any]:
@@ -264,6 +394,8 @@ def summarize_update(update: dict[str, Any] | None) -> dict[str, Any]:
                  "section": chunk.get("section"), "score": round(float(chunk.get("score", 0.0)), 3)}
                 for chunk in value
             ]
+        elif key == "tool_results":
+            summary["tool_results"] = [_tool_summary(result) for result in value]
         else:
             summary[key] = value
     return summary
@@ -310,11 +442,15 @@ def get_trace(run_id: str, *, agent=None) -> dict[str, Any] | None:
         status = "failed"
     else:
         status = "completed"
+    nodes = [step["node"] for step in steps]
     return {
         "run_id": run_id,
         "graph": GRAPH_NAME,
         "status": status,
-        "nodes": [step["node"] for step in steps],
+        "route": final.values.get("plan"),                         # la decisión del enrutador
+        "sources": [node for node in nodes if node in SOURCE_NODES],  # RAG / tools consultados, en orden
+        "notices": final.values.get("notices", []),                 # avisos de la ruta de recuperación
+        "nodes": nodes,
         "steps": steps,
         "checkpoints": len(history),
         "error": error,
@@ -333,7 +469,7 @@ def main() -> None:
     load_dotenv(process.REPO_ROOT / ".env", override=False)
     process._utf8_console()
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s %(message)s")
-    parser = argparse.ArgumentParser(description="Agente RAG de TrackFlow (LangGraph)")
+    parser = argparse.ArgumentParser(description="Agente de TrackFlow (LangGraph): RAG + tools")
     parser.add_argument("question", nargs="?")
     parser.add_argument("--check", action="store_true",
                         help="solo compila el grafo y muestra su diagrama Mermaid (no ejecuta nada)")
