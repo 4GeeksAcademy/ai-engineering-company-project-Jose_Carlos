@@ -93,6 +93,14 @@ services:
       RAG_LLM_BASE_URL: ${RAG_LLM_BASE_URL:-}
       RAG_LLM_API_KEY: ${RAG_LLM_API_KEY:-}
       RAG_MIN_SCORE: ${RAG_MIN_SCORE:-}
+      # El agente como cliente del servidor MCP (hito 27). Dentro de Docker llega por el nombre del
+      # servicio `mcp`; el token se pide para MCP_RESOURCE_URL (la URL pública), no para esta dirección.
+      AGENT_MCP_URL: ${AGENT_MCP_URL_DOCKER:-http://mcp:8001/mcp}
+      MCP_RESOURCE_URL: ${MCP_RESOURCE_URL:-}
+      MCP_AUTH_ISSUER: ${MCP_AUTH_ISSUER:-}
+      AGENT_MCP_CLIENT_ID: ${AGENT_MCP_CLIENT_ID:-}
+      AGENT_MCP_CLIENT_SECRET: ${AGENT_MCP_CLIENT_SECRET:-}
+      AGENT_MCP_SCOPES: ${AGENT_MCP_SCOPES:-}
     depends_on:
       redis:
         condition: service_healthy
@@ -117,6 +125,48 @@ services:
       timeout: 5s
       retries: 5
       start_period: 30s
+    networks:
+      - trackflow-net
+
+  # Servidor MCP de TrackFlow (hito 27, mcps/trackflow_mcp): Incidents Manager + inventario (solo lectura)
+  # como tools MCP, protegidas con OAuth (MCP Auth + Logto). Opcional: solo arranca con el perfil `mcp`,
+  # porque necesita la configuración de Logto del .env (ver hito_27.md):
+  #   docker compose --profile mcp up --build
+  # Misma imagen que el backend; llama a la API por la red de Docker (http://backend:8000).
+  mcp:
+    build:
+      context: ./services
+    profiles: ["mcp"]
+    command: ["python", "-m", "mcps.trackflow_mcp"]
+    ports:
+      - "${MCP_PORT:-8001}:8001"
+    # Variables con `:-` y no `:?`: compose interpola TODO el archivo aunque el perfil no esté activo, y un
+    # `:?` rompería `docker compose up` a quien no use MCP. Si faltan, el servidor sale con un mensaje claro.
+    environment:
+      MCP_HOST: 0.0.0.0
+      MCP_PORT: "8001"
+      TRACKFLOW_API_URL: http://backend:8000
+      MCP_AUTH_ISSUER: ${MCP_AUTH_ISSUER:-}
+      MCP_RESOURCE_URL: ${MCP_RESOURCE_URL:-}
+      MCP_SERVICE_ACCOUNT_EMAIL: ${MCP_SERVICE_ACCOUNT_EMAIL:-}
+      MCP_SERVICE_ACCOUNT_PASSWORD: ${MCP_SERVICE_ACCOUNT_PASSWORD:-}
+      MCP_CORS_ORIGINS: ${MCP_CORS_ORIGINS:-*}
+      MCP_ALLOWED_HOSTS: ${MCP_ALLOWED_HOSTS:-}
+      MCP_ALLOWED_ORIGINS: ${MCP_ALLOWED_ORIGINS:-}
+      MCP_AUTH_ERROR_DETAILS: ${MCP_AUTH_ERROR_DETAILS:-false}
+    volumes:
+      # El servidor importa mcps/ y los schemas públicos de la API (services/, packages/).
+      - ./mcps:/app/mcps
+      - ./services:/app/services
+      - ./packages:/app/packages
+    depends_on:
+      backend:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8001/health')"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
     networks:
       - trackflow-net
 
