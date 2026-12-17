@@ -1,11 +1,11 @@
-"""El asistente de TrackFlow como grafo de LangGraph: RAG + tools en tiempo real (hitos 25 y 26).
+"""El asistente de TrackFlow como grafo de LangGraph: RAG + tools en tiempo real (hitos 25, 26 y 27).
 
     uv run python -m data.pipelines.agent --check                      # compila y dibuja el grafo
     uv run python -m data.pipelines.agent "¿En qué estado está la incidencia 42?"
     uv run python -m data.pipelines.agent --trace <run_id>             # trace de una corrida guardada
 
-No reescribe nada: orquesta las piezas que ya existían (data/pipelines/rag.py para el RAG, la capa de
-servicio de incidencias e inventario para las tools) y deja registrada cada etapa.
+No reescribe nada: orquesta las piezas que ya existían (data/pipelines/rag.py para el RAG y, desde el
+hito 27, el servidor MCP de TrackFlow para las tools) y deja registrada cada etapa.
 
     START ─► receive_question ─valid─► route_question ─┬─► retrieve ───────────┐
                    │ failed                            ├─► get_incident ───────┤  (en este orden, solo
@@ -17,15 +17,18 @@ servicio de incidencias e inventario para las tools) y deja registrada cada etap
 * receive_question   valida y limpia la pregunta                       (rag.validate_question)
 * route_question     decide qué fuentes hacen falta: RAG, tools o ambos (agent_router.plan_route, un LLM)
 * retrieve           busca en la base de conocimiento                  (rag.retrieve)
-* get_incident       estado actual de UNA incidencia                   (agent_tools, gestor de incidencias)
-* list_incidents     incidencias que cumplen unos filtros              (agent_tools, gestor de incidencias)
-* get_product_stock  stock actual de un producto                       (agent_tools, inventario)
+* get_incident       estado actual de UNA incidencia                   (agent_tools → MCP get_incident)
+* list_incidents     incidencias que cumplen unos filtros              (agent_tools → MCP list_incidents)
+* get_product_stock  stock actual de un producto                       (agent_tools → MCP search_inventory_products)
 * tool_fallback      ruta de recuperación: convierte el fallo de una tool en un aviso honesto
 * generate_answer    redacta la respuesta con todo lo anterior         (rag.generate_answer)
 
 Reglas (hito 25): compilar antes de ejecutar, estado mínimo y explícito, trace consultable por corrida.
 Reglas (hito 26): las tools leen de los servicios reales y solo leen, tienen timeout, y si fallan la
 corrida NO se rompe: pasa por tool_fallback y el modelo dice honestamente qué no pudo confirmar.
+Hito 27: los nodos de tool son los mismos (mismo nombre, mismas aristas, mismo enrutador), pero ya no
+leen de los servicios en proceso: llaman al servidor MCP como cliente (agent_tools → agent_mcp_client →
+langchain-mcp-adapters). Es el ÚNICO camino del agente hacia el Incidents Manager y el inventario.
 """
 
 from __future__ import annotations

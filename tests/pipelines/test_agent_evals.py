@@ -1,4 +1,4 @@
-"""Evals del agente (hitos 25 y 26): pregunta de entrada → criterio verificable sobre el trace (qué
+"""Evals del agente (hitos 25, 26 y 27): pregunta de entrada → criterio verificable sobre el trace (qué
 fuentes se usaron y en qué orden) y sobre la respuesta.
 
     uv run python -m pytest tests/pipelines/test_agent_evals.py -v                     # offline
@@ -10,13 +10,15 @@ Qué es REAL en cada modo:
     documentos           los 4 .md de docs/company-knowledge-base/ (los mismos que indexa setup())
     embeddings           fastembed local (multilingüe)          los del .env (4Geeks)
     Qdrant               en memoria (QdrantClient(":memory:"))  en memoria
+    tools                el servidor MCP real (uvicorn) → la API de TrackFlow; solo Logto es simulado
     incidencias          services/api/store.py (TinyDB de pruebas), datos creados como los crea la API
     inventario           services/inventory_service.py sobre SQLite en memoria
     ENRUTADOR            el plan esperado, fijo                 el LLM DECIDE (lo que se evalúa)
     LLM de respuesta     doble que guarda el prompt             el modelo de RAG_GENERATION_MODEL
 
 Offline comprueba la tubería: con esa ruta, se ejecutan esos nodos y el dato correcto llega al
-prompt. Live comprueba además las dos cosas que dependen del modelo: que el enrutador elige solo la
+prompt. Desde el hito 27 las tools van por el servidor MCP: que estos evals sigan pasando igual es la
+prueba de que la migración no rompió el enrutamiento entre el RAG y las tools. Live comprueba además las dos cosas que dependen del modelo: que el enrutador elige solo la
 fuente correcta (sin que la pregunta la nombre) y que la respuesta contiene el dato.
 """
 
@@ -34,12 +36,19 @@ from sqlmodel import Session, SQLModel, create_engine
 
 import services.database
 import services.models  # noqa: F401 - registra las tablas en SQLModel.metadata
-from data.pipelines import agent, agent_tools, rag
+from data.pipelines import agent, rag
 from data.pipelines.agent_router import RoutePlan
 from data.process import rag as process
 from services import inventory_service
 from services.api import store, user_service
 from services.schemas import SKUCreate, StockEntryCreate
+from tests.mcp_server.support import (  # noqa: F401 - el servidor MCP real, como fixtures
+    agent_via_mcp,
+    api_state,
+    logto_jwks,
+    mcp_server,
+    mint_token,
+)
 
 LIVE = os.getenv("AGENT_EVALS_LIVE", "").strip().lower() in {"1", "true", "yes"}
 RAG_VARIABLES = ("RAG_EMBEDDINGS_PROVIDER", "RAG_EMBEDDING_MODEL", "RAG_GENERATION_MODEL",
@@ -152,7 +161,7 @@ class EvalCase:
     live_answer: tuple[str, ...] = ()     # (live) textos que la respuesta debe contener
     doc_source: str | None = None         # source_document que retrieve debe traer
     fallback: bool = False                # se espera la ruta de recuperación
-    break_incidents: bool = False         # el gestor de incidencias «no responde»
+    break_incidents: bool = False         # la API de TrackFlow «no responde» (el MCP devuelve UPSTREAM_UNAVAILABLE)
     extra: dict = field(default_factory=dict)
 
 
@@ -219,17 +228,12 @@ CASES = [
 ]
 
 
-def service_down(incident_id):
-    raise ConnectionError("TinyDB no responde")
-
-
 @pytest.mark.parametrize("case", CASES, ids=[case.id for case in CASES])
-def test_eval(case, knowledge_base, llm, incident, inventory):
+def test_eval(case, knowledge_base, llm, incident, inventory, agent_via_mcp):
     question = case.question.format(incident_id=incident["id"])
     plan = RoutePlan(**{key: incident["id"] if value is INCIDENT else value for key, value in case.plan.items()})
-    tool_fns = {agent.GET_INCIDENT: partial(agent_tools.get_incident, read_incident=service_down)} \
-        if case.break_incidents else {}
-    result = agent.run(question, agent=build(knowledge_base, llm, plan, **tool_fns))
+    agent_via_mcp.transport.down = case.break_incidents
+    result = agent.run(question, agent=build(knowledge_base, llm, plan))
     trace = result.trace
 
     # 1. Enrutamiento: qué fuentes se consultaron y en qué orden (y ninguna otra).

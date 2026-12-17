@@ -2,8 +2,8 @@
 tools, ruta de recuperación, checkpoints y trace.
 
 El enrutador, la búsqueda y la generación se sustituyen por dobles; las tools son las REALES de
-data/pipelines/agent_tools.py con un lector inyectado (las que leen de los servicios están en
-tests/pipelines/test_agent_tools.py). Aquí se prueba el grafo, no la calidad de las respuestas
+data/pipelines/agent_tools.py con un servidor MCP simulado inyectado (`call_mcp`); las que pasan por el
+servidor MCP real están en tests/pipelines/test_agent_tools.py y tests/mcp_server/test_agent_via_mcp.py). Aquí se prueba el grafo, no la calidad de las respuestas
 (eso son los evals de tests/pipelines/test_agent_evals.py).
 
     uv run python -m pytest tests/pipelines/test_agent_graph.py -v
@@ -17,6 +17,7 @@ import pytest
 from langgraph.graph import END, START, StateGraph
 
 from data.pipelines import agent, agent_tools
+from data.pipelines.agent_mcp_client import McpToolError
 from data.pipelines.agent_router import IncidentFilters, RoutePlan
 
 CHUNK = {"source_document": "returns-policy", "chunk_index": 1, "section": "Política de Devoluciones > Ventana",
@@ -53,6 +54,20 @@ def hanging_reader(*args):
     return INCIDENT
 
 
+def fake_mcp(incident_reader=read_incident):
+    """Un servidor MCP simulado: responde como las tools de mcps/trackflow_mcp (structuredContent o error)."""
+    def call(tool, args):
+        if tool == "get_incident":
+            found = incident_reader(args["incident_id"])
+            if found is None:
+                raise McpToolError("NOT_FOUND", "no existe")
+            return found
+        if tool == "list_incidents":
+            return {"total": 1, "by_status": {"in_progress": 1}, "returned": 1, "incidents": [INCIDENT]}
+        return {"matches": 0, "returned": 0, "products": []}
+    return call
+
+
 def make_graph(plan_router, *, generate=None, retrieve=lambda q: [CHUNK], incident_reader=read_incident,
                timeout=None):
     return agent.build_graph(
@@ -60,9 +75,10 @@ def make_graph(plan_router, *, generate=None, retrieve=lambda q: [CHUNK], incide
         retrieve_fn=retrieve,
         generate_fn=generate or RecordingGenerate(),
         router_fn=plan_router,
-        tool_fns={agent.GET_INCIDENT: partial(agent_tools.get_incident, read_incident=incident_reader, timeout=timeout),
-                  agent.LIST_INCIDENTS: partial(agent_tools.list_incidents, read_all=lambda: [INCIDENT]),
-                  agent.GET_PRODUCT_STOCK: partial(agent_tools.get_product_stock, read_products=lambda: [])},
+        tool_fns={agent.GET_INCIDENT: partial(agent_tools.get_incident, call_mcp=fake_mcp(incident_reader),
+                                              timeout=timeout),
+                  agent.LIST_INCIDENTS: partial(agent_tools.list_incidents, call_mcp=fake_mcp()),
+                  agent.GET_PRODUCT_STOCK: partial(agent_tools.get_product_stock, call_mcp=fake_mcp())},
     )
 
 

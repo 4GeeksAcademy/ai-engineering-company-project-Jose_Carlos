@@ -1,31 +1,25 @@
-"""Las tools del agente (hito 26): datos EN TIEMPO REAL del gestor de incidencias y del inventario.
+"""Las tools del agente: datos EN TIEMPO REAL del Incidents Manager y del inventario, VÍA EL SERVIDOR MCP.
 
-Tres tools, cada una hace UNA cosa y solo LEE:
+Tres tools, cada una hace UNA cosa y solo LEE (los nombres de nodo del grafo no cambian):
 
-    get_incident(incident_id)                        → una incidencia por id       (gestor de incidencias)
-    list_incidents(status, branches, category)       → incidencias filtradas       (gestor de incidencias)
-    get_product_stock(product)                       → stock de un producto        (gestor de inventario)
+    get_incident(incident_id)                   → una incidencia por id    → MCP get_incident
+    list_incidents(status, branches, category)  → incidencias filtradas    → MCP list_incidents (una llamada por sede)
+    get_product_stock(product)                  → stock de un producto     → MCP search_inventory_products
 
-Cómo leen: EN PROCESO, a través de la capa de servicio que ya usan los endpoints (no por HTTP):
+Hito 27 — migración: hasta el hito 26 estas tools leían EN PROCESO de services.api.store y
+services.inventory_service. Esa implementación se ELIMINÓ: ahora cada tool llama al servidor MCP de
+TrackFlow (mcps/trackflow_mcp) con langchain-mcp-adapters (data/pipelines/agent_mcp_client.py), con un
+token OAuth de Logto que solo trae scopes de lectura. El agente ya no tiene otro camino hacia los
+gestores: un test comprueba que este módulo no importa ninguna capa de datos.
 
-    get_incident       → services.api.store.get_incident_by_id   (lo mismo que GET /api/incidents/{id})
-    list_incidents     → services.api.store.get_all_incidents    (lo mismo que GET /api/incidents)
-    get_product_stock  → services.inventory_service.list_skus    (lo mismo que GET /inventory/products)
+Lo que NO cambió (y por eso el grafo y el enrutamiento siguen igual):
+- Los contratos de entrada y salida (GetIncidentInput, IncidentListOutput, ProductStockOutput...).
+- El ToolResult con `status` (ok, not_found, unavailable, invalid_input): ninguna tool lanza excepciones.
+- El timeout: cada llamada se ejecuta en un hilo y se espera como mucho TOOL_TIMEOUT_SECONDS (4 s). Si no
+  responde a tiempo, status="unavailable" y el grafo sigue por su ruta de recuperación (tool_fallback).
 
-El agente y los dos gestores viven en el mismo paquete y en el mismo proceso de FastAPI, así que
-la tool llama directamente a esas funciones: siempre el dato actual (TinyDB y Supabase, sin la
-caché de 5 minutos del endpoint de inventario), sin credenciales (no se pasa por HTTP, no hay JWT
-que validar) y sin datos simulados. La salida se valida con los mismos schemas públicos de la
-API (IncidentRead, SKURead): la tool no ve más campos de los que vería un cliente HTTP.
-
-Solo lectura: este módulo solo puede usar las funciones de READ_ONLY_FUNCTIONS. Un test
-(tests/pipelines/test_agent_tools.py) recorre su código y falla si aparece cualquier otra.
-
-Timeout: cada llamada se ejecuta en un hilo y se espera como mucho TOOL_TIMEOUT_SECONDS (4 s). Si no
-responde a tiempo, la tool devuelve status="unavailable" y el grafo sigue por su ruta de fallback;
-el hilo atascado termina por su cuenta (Python no puede matar un hilo), sin bloquear la corrida.
-
-Ninguna tool lanza excepciones: siempre devuelven un ToolResult con su `status`.
+Traducción de los errores del servidor MCP: NOT_FOUND → not_found; cualquier otro (UPSTREAM_UNAVAILABLE,
+INSUFFICIENT_SCOPE, un 401, la red...) → unavailable. El agente nunca inventa un dato que no recibió.
 """
 
 from __future__ import annotations
@@ -33,7 +27,7 @@ from __future__ import annotations
 import logging
 import os
 import time
-import unicodedata
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FutureTimeout
 from typing import Any, Callable, Literal
@@ -43,6 +37,8 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from services.api.incident_models import Branch, Category, IncidentRead, Status
 from services.schemas import SKURead, Warehouse
 
+# Solo los CONTRATOS públicos de la API (schemas Pydantic). Ningún acceso a datos: eso es del servidor MCP.
+
 logger = logging.getLogger("rag.agent.tools")
 
 GET_INCIDENT = "get_incident"
@@ -50,8 +46,14 @@ LIST_INCIDENTS = "list_incidents"
 GET_PRODUCT_STOCK = "get_product_stock"
 TOOLS = (GET_INCIDENT, LIST_INCIDENTS, GET_PRODUCT_STOCK)
 
-# Las ÚNICAS funciones de los servicios que este módulo puede llamar (todas de lectura).
-READ_ONLY_FUNCTIONS = {"get_incident_by_id", "get_all_incidents", "list_skus"}
+# Las ÚNICAS tools del servidor MCP que el agente invoca (todas de solo lectura). Un test lo comprueba.
+MCP_GET_INCIDENT = "get_incident"
+MCP_LIST_INCIDENTS = "list_incidents"
+MCP_SEARCH_PRODUCTS = "search_inventory_products"
+READ_ONLY_MCP_TOOLS = {MCP_GET_INCIDENT, MCP_LIST_INCIDENTS, MCP_SEARCH_PRODUCTS}
+
+# call_mcp(nombre_de_tool, argumentos) → structuredContent, o lanza McpToolError / un error de red.
+McpCall = Callable[[str, dict[str, Any]], dict[str, Any]]
 
 DEFAULT_TOOL_TIMEOUT_SECONDS = 4.0
 MAX_LISTED_INCIDENTS = 10
@@ -138,6 +140,18 @@ class _NotFound(Exception):
     """El servicio respondió, pero lo buscado no existe."""
 
 
+def _call(call_mcp: McpCall | None, tool: str, args: dict[str, Any]) -> dict[str, Any]:
+    """Llama a una tool del servidor MCP; NOT_FOUND se convierte en _NotFound (el resto sube tal cual)."""
+    from data.pipelines import agent_mcp_client   # importado al usarse: los tests inyectan call_mcp
+
+    try:
+        return (call_mcp or agent_mcp_client.call_tool)(tool, args)
+    except agent_mcp_client.McpToolError as error:
+        if error.code == "NOT_FOUND":
+            raise _NotFound() from error
+        raise
+
+
 # ---------------------------------------------------------------------------
 # 2. El envoltorio común: validar entrada → llamar con timeout → clasificar el resultado
 # ---------------------------------------------------------------------------
@@ -165,93 +179,57 @@ def _run(tool: str, input_model: type[_Input], args: dict[str, Any], call: Calla
         return result("unavailable", used=used, exception="TimeoutError")
     except _NotFound:
         return result("not_found", used=used)
-    except Exception as error:  # noqa: BLE001 - servicio caído, archivo ilegible, Supabase sin red...
+    except Exception as error:  # noqa: BLE001 - servidor MCP caído, 401, API caída (UPSTREAM_UNAVAILABLE)...
         logger.warning("agent_tool_failed tool=%s exception=%s detail=%s", tool, type(error).__name__, error)
         return result("unavailable", used=used, exception=type(error).__name__)
     return result("ok", used=used, output=output)
 
 
 # ---------------------------------------------------------------------------
-# 3. Lectores por defecto: la capa de servicio real (importada al usarse, no al importar el módulo)
+# 3. Las tools (cada una, una llamada a una tool de SOLO LECTURA del servidor MCP)
 # ---------------------------------------------------------------------------
 
-def _read_incident(incident_id: int) -> dict | None:
-    from services.api import store   # abre TinyDB: solo cuando de verdad se consulta
-
-    return store.get_incident_by_id(incident_id)
-
-
-def _read_all_incidents() -> list[dict]:
-    from services.api import store
-
-    return store.get_all_incidents()
-
-
-def _read_products() -> list[SKURead]:
-    from sqlmodel import Session
-
-    from services import inventory_service
-    from services.database import engine
-
-    with Session(engine) as db:      # una sesión propia, de solo lectura: no hay commit
-        return inventory_service.list_skus(db)
-
-
-# ---------------------------------------------------------------------------
-# 4. Las tools
-# ---------------------------------------------------------------------------
-
-def get_incident(args: dict[str, Any], *, read_incident: Callable[[int], dict | None] | None = None,
+def get_incident(args: dict[str, Any], *, call_mcp: McpCall | None = None,
                  timeout: float | None = None) -> ToolResult:
     """Una incidencia por su id, con su estado actual."""
     def call(params: GetIncidentInput) -> IncidentRead:
-        incident = (read_incident or _read_incident)(params.incident_id)
-        if incident is None:
-            raise _NotFound()
-        return IncidentRead.model_validate(incident)
+        return IncidentRead.model_validate(_call(call_mcp, MCP_GET_INCIDENT, {"incident_id": params.incident_id}))
 
     return _run(GET_INCIDENT, GetIncidentInput, args, call, timeout)
 
 
-def list_incidents(args: dict[str, Any], *, read_all: Callable[[], list[dict]] | None = None,
+def list_incidents(args: dict[str, Any], *, call_mcp: McpCall | None = None,
                    timeout: float | None = None) -> ToolResult:
-    """Las incidencias que cumplen los filtros: el total, el reparto por estado y las más recientes."""
+    """Las incidencias que cumplen los filtros: el total, el reparto por estado y las más recientes.
+
+    El servidor MCP filtra por UNA sede (como GET /api/incidents); varias sedes (Zaragoza = almacén +
+    oficina) son una llamada por sede, y aquí se juntan: las sedes no se solapan, así que se suman.
+    """
     def call(params: ListIncidentsInput) -> IncidentListOutput:
-        matching = [
-            incident for incident in (read_all or _read_all_incidents)()
-            if (params.status is None or incident["status"] == params.status)
-            and (not params.branches or incident["branch"] in params.branches)
-            and (params.category is None or incident["category"] == params.category)
-        ]
+        base = {key: value for key, value in {"status": params.status, "category": params.category}.items() if value}
+        total, by_status, incidents = 0, Counter(), []
+        for branch in params.branches or [None]:
+            page = _call(call_mcp, MCP_LIST_INCIDENTS,
+                         {**base, **({"branch": branch} if branch else {}), "limit": MAX_LISTED_INCIDENTS})
+            total += page["total"]
+            by_status.update(page["by_status"])
+            incidents.extend(page["incidents"])
         # El mismo orden que GET /api/incidents: las más recientes primero.
-        matching.sort(key=lambda incident: (incident["created_at"], incident["id"]), reverse=True)
-        by_status: dict[str, int] = {}
-        for incident in matching:
-            by_status[incident["status"]] = by_status.get(incident["status"], 0) + 1
-        return IncidentListOutput(total=len(matching), by_status=by_status,
-                                  incidents=[IncidentBrief.model_validate(i) for i in matching[:MAX_LISTED_INCIDENTS]])
+        incidents.sort(key=lambda incident: (incident["created_at"], incident["id"]), reverse=True)
+        return IncidentListOutput(total=total, by_status=dict(by_status),
+                                  incidents=[IncidentBrief.model_validate(i) for i in incidents[:MAX_LISTED_INCIDENTS]])
 
     return _run(LIST_INCIDENTS, ListIncidentsInput, args, call, timeout)
 
 
-def _plain(text: str) -> str:
-    """Minúsculas y sin tildes: «Camiseta Algodón» y «camiseta algodon» deben coincidir."""
-    decomposed = unicodedata.normalize("NFKD", text.lower())
-    return "".join(char for char in decomposed if not unicodedata.combining(char))
-
-
-def get_product_stock(args: dict[str, Any], *, read_products: Callable[[], list[SKURead]] | None = None,
+def get_product_stock(args: dict[str, Any], *, call_mcp: McpCall | None = None,
                       timeout: float | None = None) -> ToolResult:
     """El stock actual de los productos cuyo nombre o código SKU contiene TODAS las palabras buscadas."""
     def call(params: ProductStockInput) -> ProductStockOutput:
-        words = _plain(params.product).split()
-        matches = [
-            product for product in (read_products or _read_products)()
-            if all(word in _plain(f"{product.name} {product.sku}") for word in words)
-        ]
-        if not matches:
+        found = _call(call_mcp, MCP_SEARCH_PRODUCTS, {"query": params.product, "limit": MAX_PRODUCT_MATCHES})
+        if not found["matches"]:
             raise _NotFound()
-        return ProductStockOutput(matches=len(matches), products=[
-            ProductStock.model_validate(product.model_dump()) for product in matches[:MAX_PRODUCT_MATCHES]])
+        return ProductStockOutput(matches=found["matches"], products=[
+            ProductStock.model_validate(SKURead.model_validate(product).model_dump()) for product in found["products"]])
 
     return _run(GET_PRODUCT_STOCK, ProductStockInput, args, call, timeout)

@@ -1,10 +1,13 @@
-"""Tests de las tools del agente (hito 26) contra la capa de servicio REAL.
+"""Tests de las tools del agente (hitos 26 y 27) contra los servicios REALES, ahora A TRAVÉS DEL SERVIDOR MCP.
+
+Hito 27: las tools ya no leen en proceso. Cada test pasa por el camino de producción:
+agent_tools → agent_mcp_client (langchain-mcp-adapters) → servidor MCP (uvicorn, con token OAuth) →
+API de TrackFlow → TinyDB / SQLite. Las fixtures del servidor MCP vienen de tests/mcp_server/support.py.
 
 - Incidencias: el TinyDB de pruebas de tests/conftest.py, escrito con services/api/store.py (lo mismo
-  que escribe POST /api/incidents). La tool lo lee con su lector por defecto.
+  que escribe POST /api/incidents).
 - Inventario: services/inventory_service.py sobre un SQLite en memoria con los modelos reales; se
-  sustituye `services.database.engine` (el de Supabase) por ese SQLite, así la tool usa su lector
-  por defecto sin tocar Supabase.
+  sustituye `services.database.engine` (el de Supabase) por ese SQLite, y la API lo usa en get_db.
 
 Nada de datos inventados en las tools: los datos de cada test se crean con los servicios, como los
 crearía la aplicación.
@@ -23,14 +26,27 @@ from sqlmodel import Session, SQLModel, create_engine
 
 import services.database
 import services.models  # noqa: F401 - registra las tablas en SQLModel.metadata
-from data.pipelines import agent_tools
+from data.pipelines import agent, agent_mcp_client, agent_router, agent_tools
 from services import inventory_service
 from services.api import store, user_service
 from services.schemas import SKUCreate, StockEntryCreate
+from tests.mcp_server.support import (  # noqa: F401 - el servidor MCP real, como fixtures
+    agent_via_mcp,
+    api_state,
+    logto_jwks,
+    mcp_server,
+    mint_token,
+)
 
 INCIDENT = {"title": "Paquete perdido en Zaragoza", "description": "El cliente no recibió el pedido 123.",
             "category": "lost_parcel", "origin": "customer", "branch": "zaragoza_warehouse", "status": "open",
             "created_at": "2026-12-01T09:00:00+00:00", "updated_at": "2026-12-01T09:00:00+00:00"}
+
+
+@pytest.fixture(autouse=True)
+def through_mcp(agent_via_mcp):
+    """Todas las tools de este módulo llegan a los servicios por el servidor MCP."""
+    yield agent_via_mcp
 
 
 @pytest.fixture(autouse=True)
@@ -87,7 +103,7 @@ def test_get_incident_reports_a_missing_ticket():
 @pytest.mark.parametrize("args", [{"incident_id": 0}, {"incident_id": "cuarenta"}, {}, {"incident_id": 1, "x": 1}])
 def test_get_incident_rejects_invalid_input_without_calling_the_service(args):
     calls = []
-    result = agent_tools.get_incident(args, read_incident=lambda incident_id: calls.append(incident_id))
+    result = agent_tools.get_incident(args, call_mcp=lambda tool, arguments: calls.append(arguments))
     assert result.status == "invalid_input" and calls == []
 
 
@@ -150,10 +166,10 @@ def test_get_product_stock_reports_an_unknown_product(inventory):
 # ---------------------------------------------------------------------------
 
 def test_a_broken_service_is_reported_as_unavailable_without_its_message():
-    def broken():
+    def broken(tool, arguments):
         raise ConnectionError("could not connect to aws-0-eu.pooler.supabase.com")
 
-    result = agent_tools.get_product_stock({"product": "zapatilla"}, read_products=broken)
+    result = agent_tools.get_product_stock({"product": "zapatilla"}, call_mcp=broken)
     assert result.status == "unavailable" and result.exception == "ConnectionError"
     assert "supabase" not in result.model_dump_json()
 
@@ -161,7 +177,7 @@ def test_a_broken_service_is_reported_as_unavailable_without_its_message():
 def test_a_slow_service_hits_the_timeout(monkeypatch):
     monkeypatch.setenv("AGENT_TOOL_TIMEOUT_SECONDS", "0.2")
     started = time.perf_counter()
-    result = agent_tools.get_incident({"incident_id": 1}, read_incident=lambda i: time.sleep(2))
+    result = agent_tools.get_incident({"incident_id": 1}, call_mcp=lambda tool, arguments: time.sleep(2))
     assert time.perf_counter() - started < 1
     assert result.status == "unavailable" and result.exception == "TimeoutError"
 
@@ -175,13 +191,25 @@ def test_the_default_timeout_is_four_seconds(monkeypatch):
 # Solo lectura
 # ---------------------------------------------------------------------------
 
-def test_the_tools_only_use_read_functions_of_the_services():
-    """Recorre el código de agent_tools: de `store` e `inventory_service` solo se puede usar lo de lectura."""
+def test_the_tools_only_call_read_only_mcp_tools():
+    """Recorre agent_tools: cada llamada al servidor MCP (_call) usa una tool de READ_ONLY_MCP_TOOLS."""
     tree = ast.parse(inspect.getsource(agent_tools))
-    used = {node.attr for node in ast.walk(tree)
-            if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name)
-            and node.value.id in {"store", "inventory_service"}}
-    assert used == agent_tools.READ_ONLY_FUNCTIONS
+    constants = {name: value for name, value in vars(agent_tools).items() if isinstance(value, str)}
+    called = {constants[node.args[1].id] for node in ast.walk(tree)
+              if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "_call"}
+    assert called == agent_tools.READ_ONLY_MCP_TOOLS == {"get_incident", "list_incidents", "search_inventory_products"}
+
+
+@pytest.mark.parametrize("module", [agent, agent_tools, agent_router, agent_mcp_client])
+def test_the_agent_has_no_other_path_to_the_services(module):
+    """Hito 27: ni el grafo ni sus tools importan la capa de datos. El único camino es el servidor MCP."""
+    tree = ast.parse(inspect.getsource(module))
+    imported = {alias.name for node in ast.walk(tree) if isinstance(node, ast.Import) for alias in node.names}
+    imported |= {f"{node.module}.{alias.name}" for node in ast.walk(tree)
+                 if isinstance(node, ast.ImportFrom) and node.module for alias in node.names}
+    forbidden = ("services.api.store", "services.inventory_service", "services.database", "services.api.incident_service")
+    assert not [name for name in imported if name.startswith(forbidden)]
+    assert not hasattr(agent_tools, "_read_incident") and not hasattr(agent_tools, "READ_ONLY_FUNCTIONS")
 
 
 def test_running_every_tool_leaves_the_data_unchanged(incident, inventory):

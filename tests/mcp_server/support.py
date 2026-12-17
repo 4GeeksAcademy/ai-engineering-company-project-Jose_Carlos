@@ -38,6 +38,7 @@ from sqlmodel import Session, SQLModel, create_engine
 
 import services.api.main as main
 import services.models  # noqa: F401 - registra las tablas en SQLModel.metadata
+from data.pipelines import agent_mcp_client
 from mcps.trackflow_mcp.api_client import TrackFlowApi
 from mcps.trackflow_mcp.config import Settings
 from mcps.trackflow_mcp.server import create_app
@@ -48,6 +49,7 @@ from services.schemas import SKUCreate, StockEntryCreate
 
 ISSUER = "https://tenant.logto.test/oidc"
 ALL = ("incidents:read", "incidents:write", "inventory:read")
+AGENT_SCOPES = ("incidents:read", "inventory:read")   # los del cliente M2M del agente en Logto
 KID = "test-key"
 SERVICE_PASSWORD = "mcp-service-password"
 
@@ -201,6 +203,25 @@ def call(mcp_session, mint_token):
 
     return _call
 
+
+
+@pytest.fixture
+def agent_via_mcp(mcp_server, mint_token, monkeypatch):
+    """El cliente MCP del agente apuntando a este servidor, con un token como el de su app M2M de Logto."""
+
+    class Bearer(httpx.Auth):
+        def __init__(self, token):
+            self.token = token
+
+        def auth_flow(self, request):
+            request.headers["Authorization"] = f"Bearer {self.token}"
+            yield request
+
+    monkeypatch.setenv("AGENT_MCP_URL", mcp_server.url)
+    monkeypatch.setattr(agent_mcp_client, "auth_from_env", lambda: Bearer(mint_token(AGENT_SCOPES, client_id="agent-m2m")))
+    agent_mcp_client.reset()
+    yield mcp_server
+    agent_mcp_client.reset()
 
 
 def error_of(result) -> dict:

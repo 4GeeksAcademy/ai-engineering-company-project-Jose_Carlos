@@ -100,7 +100,8 @@ def test_a_crash_outside_the_nodes_is_a_clear_500(client, monkeypatch):
 
 
 def test_a_failing_tool_is_not_an_http_error_but_an_honest_answer(client, monkeypatch):
-    """Hito 26: si el gestor de incidencias no responde, la corrida pasa por tool_fallback y es un 200."""
+    """Hito 26: si el gestor de incidencias (desde el hito 27, el servidor MCP) no responde, la corrida pasa
+    por tool_fallback y es un 200."""
     from functools import partial
 
     from data.pipelines import agent_tools
@@ -113,7 +114,7 @@ def test_a_failing_tool_is_not_an_http_error_but_an_honest_answer(client, monkey
 
     use_graph(monkeypatch, generate_fn=generate, router_fn=lambda q: RoutePlan(incident_id=7),
               tool_fns={agent.GET_INCIDENT: partial(agent_tools.get_incident,
-                                                    read_incident=raises(ConnectionError("TinyDB bloqueado")))})
+                                                    call_mcp=raises(ConnectionError("TinyDB bloqueado")))})
     response = client.post("/agent/query", json={"question": "¿En qué estado está la incidencia 7?"})
     assert response.status_code == 200
     body = response.json()
