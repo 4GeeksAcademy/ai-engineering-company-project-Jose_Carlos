@@ -1158,6 +1158,13 @@ La respuesta exacta del intento A es:
 | Error de CORS en la consola del navegador | `MCP_CORS_ORIGINS` restringido | Déjalo vacío (`*`) o añade el origen de Playground |
 | `421 Invalid Host header` | Activaste `MCP_ALLOWED_HOSTS` sin el host de Codespaces | Añade `<codespace>-8001.app.github.dev` o vacía la variable |
 | Mi agente responde «No pude confirmar...» | El agente no llega al servidor MCP o le falta configuración | Mira el log de la API (`agent_tool_failed ... exception=...`) y `AGENT_MCP_*` |
+| 401 con `server: Kestrel` y `www-authenticate: tunnel`, y la petición no aparece en la terminal del servidor | Lo responde el **túnel de Codespaces**: el puerto ha vuelto a ser privado | Ports → 8001 → Public. Compruébalo cada vez que retomes |
+| `No module named mcps.trackflow_mcp` | El Codespace no está en la rama del hito | `git switch feature/mcp-oauth-tools && git pull && uv sync` |
+| `bash: .env: line N: syntax error` al hacer `source .env` | El `.env` no es un script de bash (`EMAIL_FROM=... <...>`) | No uses `source`: lee cada variable con `grep` ([registro](docs/mcp/validacion-codespaces.md)) |
+| Playground conectado, pero el servidor registra `Missing Authorization header` | Ese cliente no envía el Bearer token | Usa **MCP Inspector** (`npx @modelcontextprotocol/inspector`) con *Custom Headers* `Authorization: Bearer <token>` |
+
+El diario de la validación real (qué falló, por qué y la secuencia que funciona) está en
+[docs/mcp/validacion-codespaces.md](docs/mcp/validacion-codespaces.md).
 
 ---
 
