@@ -9,7 +9,7 @@ y la secuencia de comandos que funciona. La teoría está en [hito_27.md](../../
 
 ---
 
-## 1. Estado (18-12-2026)
+## 1. Estado (31-12-2026)
 
 | Pieza | Estado |
 |---|---|
@@ -20,11 +20,13 @@ y la secuencia de comandos que funciona. La teoría está en [hito_27.md](../../
 | API (8000) y servidor MCP (8001) arrancados en el Codespace | ✅ Funcionan |
 | Cuenta de servicio creada; login `200` | ✅ Hecho |
 | `curl` con token por la URL pública: 7 tools, `list_incidents` OK, auditoría `mcp_tool_call ... outcome=ok` | ✅ Hecho |
-| `curl` sin token → 401 | ⏳ Sin capturar |
+| `curl` sin token → 401 | ✅ Hecho (31-12) |
+| **Pruebas internas completas en el Codespace (`localhost:8001`)**: flujo de tickets, `INVALID_TRANSITION`, `NOT_FOUND`, inventario, 3 intentos de escritura → `INVENTORY_READ_ONLY`, token del agente → `INSUFFICIENT_SCOPE`, auditoría | ✅ Hecho (31-12) |
+| El agente de la API usa el MCP con Logto real (`/agent/query`) | ⏳ Pendiente |
 | Cliente externo conectado (mcpsplayground.com / MCP Inspector) | ❌ Pendiente: ver intentos 7-9 |
 | Flujo por tool, intentos de escritura, mínimo privilegio, capturas | ⏳ Pendiente |
 
-**Siguiente paso:** poner el puerto 8001 en **Public** otra vez, comprobarlo con `curl.exe -i .../health`
+**Siguiente paso:** probar el agente (`/agent/query`) y después poner el puerto 8001 en **Public** otra vez, comprobarlo con `curl.exe -i .../health`
 (debe responder `server: uvicorn`, no `Kestrel`) y reconectar el MCP Inspector (sección 4).
 
 ---
@@ -41,6 +43,9 @@ y la secuencia de comandos que funciona. La teoría está en [hito_27.md](../../
 | 6 | `bash: .env: line 24: syntax error near unexpected token newline` y `JSONDecodeError` al pedir el token | `source .env` ejecuta el `.env` como bash; `EMAIL_FROM=TrackFlow <onboarding@resend.dev>` rompe (`<` `>`). Las variables quedaban vacías | **No usar `source .env`**: leer cada variable con la función `leer` (sección 4) |
 | 7 | mcpsplayground.com: «Connection closed»; en el servidor `Missing Authorization header` → 401 | La web no envía el Bearer token aunque esté puesto (la web está a la venta y parece sin mantenimiento) | Cambiar de cliente: **MCP Inspector** oficial |
 | 8 | Reintentos en mcpsplayground.com: ni siquiera llegan al servidor | Seguramente el mismo problema que el 9 (el puerto volvió a ser privado) | Ver 9 |
+| 10 | La API no arranca: `tenant/user postgres.<ref> not found` | El proyecto de Supabase estaba **pausado** (plan gratuito, ~7 días sin uso) | Supabase → *Restore project*, esperar a *Active* y rearrancar la API |
+| 11 | «No tengo el App ID / App secret del tester» | No caducan (solo caduca el token, 1 h) | Logto → Applications → la app → *Endpoints & Credentials*. Guardarlos en el `.env` como `MCP_TESTER_CLIENT_ID/SECRET` (no los usa el código) |
+| 12 | `KeyError: 'result'` al llamar a una tool | Error de protocolo JSON-RPC: `SKU`/`ID` vacío o con texto rompía el JSON | Comprobar `echo "[$SKU]"`; la función `tool` nueva muestra `ERROR DE PROTOCOLO` |
 | 9 | MCP Inspector 2.13.0: 401 en `initialize`, sin líneas nuevas en el servidor. Respuesta con `server: Kestrel`, `vssaas-request-id` y **`www-authenticate: tunnel`** | El 401 lo da **el túnel de GitHub**, no el servidor: el puerto 8001 había **vuelto a privado**. El Inspector sí enviaba `authorization` | Ports → 8001 → **Public**, comprobar `/health` desde el PC y reconectar. **Pendiente de confirmar** |
 
 **Cómo distinguir de dónde viene un 401:**
