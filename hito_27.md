@@ -41,7 +41,7 @@ ventaja de cada elección), cómo se prueba, cómo leer lo que devuelve y qué f
 18. [Paso 11 — Tests](#18-paso-11--tests)
 19. [Configurar Logto Cloud, paso a paso](#19-configurar-logto-cloud-paso-a-paso)
 20. [Probarlo en local con curl](#20-probarlo-en-local-con-curl)
-21. [Validación en MCP Playground desde GitHub Codespaces (lo haces tú)](#21-validación-en-mcp-playground-desde-github-codespaces-lo-haces-tú)
+21. [Validación con un cliente MCP externo desde GitHub Codespaces (lo haces tú)](#21-validación-con-un-cliente-mcp-externo-desde-github-codespaces-lo-haces-tú)
 22. [Cómo interpretar las respuestas](#22-cómo-interpretar-las-respuestas)
 23. [Cómo se comprobó](#23-cómo-se-comprobó)
 24. [Errores y sorpresas por el camino](#24-errores-y-sorpresas-por-el-camino)
@@ -81,8 +81,9 @@ Con estas condiciones:
    tool, qué cliente y qué resultado).
 7. **Migración completa**: el agente debe dejar de llamar directamente al Incidents Manager y usar las
    tools del servidor MCP con `langchain-mcp-adapters`, **sin romper** el enrutamiento RAG / tools.
-8. **Validación en MCP Playground** desde GitHub Codespaces. Esa parte la haces tú, con la guía de la
-   [sección 21](#21-validación-en-mcp-playground-desde-github-codespaces-lo-haces-tú).
+8. **Validación en MCP Playground** desde GitHub Codespaces (hecha con **MCP Inspector**, el cliente
+   oficial, porque mcpsplayground.com no envía el token). Esa parte la haces tú, con la guía de la
+   [sección 21](#21-validación-con-un-cliente-mcp-externo-desde-github-codespaces-lo-haces-tú).
 
 ---
 
@@ -279,7 +280,7 @@ inserta `/.well-known/oauth-protected-resource` **entre el host y la ruta** del 
 |---|---|---|
 | **El agente** | **client_credentials**: la aplicación envía su `client_id` y su `client_secret` y recibe un token | No hay ningún humano: es una máquina actuando por sí misma (M2M) |
 | Un humano en una app (futuro) | **authorization code + PKCE**: el navegador abre el login de Logto y vuelve con un código que se canjea por un token | El token representa a **una persona**, con los permisos de su rol |
-| **Playground, en este hito** | Un token client_credentials de una app M2M «de pruebas», pegado como cabecera | Es lo más fiable para validar el servidor; el login interactivo depende de cómo registre su cliente Playground (ver [pendiente](#26-lo-que-queda-pendiente)) |
+| **El cliente externo (MCP Inspector), en este hito** | Un token client_credentials de una app M2M «de pruebas», pegado como cabecera | Es lo más fiable para validar el servidor; el login interactivo depende de cómo registre su cliente cada herramienta (ver [pendiente](#26-lo-que-queda-pendiente)) |
 
 ### 5.7 «Token passthrough»: lo que el servidor NO hace
 
@@ -1012,12 +1013,19 @@ En el `trace`, `sources` debe ser `["get_incident"]`. En la terminal del servido
 
 ---
 
-## 21. Validación en MCP Playground desde GitHub Codespaces (lo haces tú)
+## 21. Validación con un cliente MCP externo desde GitHub Codespaces (lo haces tú)
 
-El objetivo: conectar un cliente MCP **externo** (Playground, que corre en Internet) a tu servidor y
-ejecutar **un flujo completo por cada tool**, más el intento de escritura en el inventario. Playground no
-puede llegar a `localhost` de tu ordenador; por eso el servidor corre en **Codespaces** y se expone con
-una URL pública.
+El objetivo: conectar un cliente MCP **externo** a tu servidor y ejecutar **un flujo completo por cada
+tool**, más el intento de escritura en el inventario. Un cliente de fuera no puede llegar a `localhost`
+de tu ordenador; por eso el servidor corre en **Codespaces** y se expone con una URL pública.
+
+**El cliente: MCP Inspector.** El encargo nombraba MCP Playground (mcpsplayground.com), pero esa web no
+envía la cabecera `Authorization` aunque se rellene: el servidor registraba `Missing Authorization header`
+y respondía 401 (intento 7 del [registro](docs/mcp/validacion-codespaces.md)). Se usó
+**MCP Inspector**, el cliente oficial del proyecto MCP, que corre en tu PC (`npx
+@modelcontextprotocol/inspector`) y llega al Codespace por la misma URL pública: la prueba sigue siendo
+desde fuera. La validación se hizo el **02-01-2027** y todas las pruebas dieron lo esperado
+([resultados](docs/mcp/validacion-codespaces.md#5-resultados-de-la-validación-externa-02-01-2027)).
 
 ### 21.1 Preparar el Codespace
 
@@ -1047,7 +1055,9 @@ una URL pública.
 3. Abre la pestaña **Ports** del panel inferior de VS Code. Busca el **8001**; si no aparece, pulsa
    *Forward a Port* y escribe `8001`.
 4. Haz clic derecho sobre el puerto 8001 → **Port Visibility → Public**. Sin esto, GitHub pide iniciar
-   sesión antes de dejar pasar la petición, y Playground recibe una página de login en vez de tu servidor.
+   sesión antes de dejar pasar la petición, y el cliente recibe un 401 del túnel (`server: Kestrel`,
+   `www-authenticate: tunnel`) en vez de llegar a tu servidor. **Codespaces puede devolver el puerto a
+   privado** al reiniciarse: compruébalo cada vez que retomes.
 5. Copia la **Forwarded Address** (`https://<codespace>-8001.app.github.dev`) y compruébala **desde tu
    ordenador**, no desde el Codespace:
    ```bash
@@ -1059,36 +1069,68 @@ una URL pública.
    ```
    La metadata debe mostrar `"resource"` igual a tu `MCP_RESOURCE_URL`.
 
-### 21.3 Conseguir el token para Playground
+### 21.3 Conseguir el token para el cliente
 
 Con la aplicación **MCP Playground tester** de Logto (los 3 scopes), usa el `curl` del
-[paso 6 de la sección 19](#19-configurar-logto-cloud-paso-a-paso). El token dura 1 hora; si Playground
+[paso 6 de la sección 19](#19-configurar-logto-cloud-paso-a-paso). El token dura 1 hora; si el cliente
 empieza a dar 401, pide otro.
+
+**Cópialo desde un fichero, no desde la terminal.** El token mide unos 800 caracteres y, al copiarlo de
+la terminal, los saltos de línea visuales se cuelan dentro del valor: el Inspector conecta y se
+desconecta al instante. En el Codespace:
+
+```bash
+echo "Bearer $TOKEN" > /tmp/token.txt && code /tmp/token.txt   # en el editor: Ctrl+A, Ctrl+C
+```
+
+Antes de pegarlo, confirma que el servidor lo acepta por la URL pública (debe dar `HTTP 200`):
+
+```bash
+curl -s -o /dev/null -w "HTTP %{http_code}\n" -X POST "$MCP_RESOURCE_URL" \
+  -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -H "Accept: application/json, text/event-stream" \
+  -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}'
+```
 
 Pide también un **segundo token, de solo lectura**, con la aplicación **TrackFlow Agent**
 (`scope="incidents:read inventory:read"`). Lo usarás para demostrar el mínimo privilegio.
 
-### 21.4 Conectar Playground
+### 21.4 Conectar MCP Inspector
 
-1. Abre MCP Playground y crea una conexión nueva:
-   - **Transporte**: *Streamable HTTP* (a veces aparece solo como *HTTP*). No elijas *SSE*.
+1. En la PowerShell de tu PC (Node 18 o superior): `npx @modelcontextprotocol/inspector`. Se abre en el
+   navegador; deja esa ventana abierta.
+2. En la tarjeta del servidor (vale con editar `example-server-default`):
    - **URL**: `https://<codespace>-8001.app.github.dev/mcp`, **con** `/mcp` al final.
-   - **Autenticación**: *Bearer token* con el token de la app *MCP Playground tester*. Si Playground no
-     tiene ese campo, añade una cabecera personalizada `Authorization` con el valor `Bearer <token>`.
-2. Pulsa **Connect**. Debe aparecer el servidor `trackflow` y la lista de **7 tools**. Abre una y
-   comprueba que se ven su descripción, el esquema de argumentos y los valores permitidos (los `enum`).
-3. Si Playground ofrece además un **login OAuth** («Authorize», «Sign in»), sigue usando el token pegado
-   en este hito: es el camino que el servidor soporta seguro (ver [pendiente](#26-lo-que-queda-pendiente)).
+   - **Transport**: *Streamable HTTP*. No elijas *SSE*.
+3. **Settings → Custom Headers → + Add Header**: nombre `Authorization`, valor `Bearer <token>` (el
+   contenido de `token.txt`). Comprueba que la cabecera queda **activada**.
+4. No uses el botón de OAuth: en este hito el servidor se prueba con el token pegado (ver
+   [pendiente](#26-lo-que-queda-pendiente)).
+5. Activa el interruptor de la tarjeta. Debe quedar **Connected** y, en la terminal del servidor MCP,
+   aparecer `POST /mcp ... 200` con una IP que no es `127.0.0.1`: la petición llega desde fuera.
+6. **Tools → List Tools**: deben salir las **7 tools**. Abre una y comprueba que se ven su descripción, el
+   esquema de argumentos y los valores permitidos (los `enum`).
+
+Si no conecta, no mires el DevTools del navegador: ahí solo se ven las llamadas de la página al proxy
+local del Inspector (`connect`, `send`, `disconnect`), todas con `200`. Mira la terminal del servidor MCP
+y el *Network log* del propio Inspector, con la [tabla de la sección 21.8](#218-si-algo-falla).
 
 ### 21.5 Un flujo completo por cada tool
 
-Ejecuta los pasos en este orden y haz una captura de cada resultado. Guárdalas en `docs/mcp/` con el
-número del paso (`01-tools-list.png`, `02-create-incident.png`...).
+Ejecuta los pasos en este orden: **Tools** → elige la tool → rellena el formulario → **Run Tool**.
+
+**La evidencia es el log de auditoría**, no capturas: cada invocación deja una línea con la tool, el
+cliente y el resultado. Arranca el servidor guardando su salida y, al terminar, extrae las líneas:
+
+```bash
+uv run python -m mcps.trackflow_mcp 2>&1 | tee /tmp/mcp-audit.log      # terminal del servidor
+grep -E "mcp_tool_call|mcp_inventory_write_rejected|Missing Authorization|invalid_token" /tmp/mcp-audit.log
+```
 
 | # | Tool | Argumentos | Resultado esperado |
 |---|---|---|---|
 | 1 | (Connect) | — | 7 tools listadas, con descripciones y esquemas |
-| 2 | `create_incident` | `{"title":"Prueba MCP Playground","description":"Ticket creado desde Playground para validar el servidor MCP.","category":"system_failure","origin":"internal","branch":"central"}` | Ticket con `id` nuevo y `"status":"open"`. Apunta el `id` |
+| 2 | `create_incident` | `{"title":"Prueba MCP Inspector","description":"Ticket creado desde MCP Inspector para validar el servidor MCP.","category":"system_failure","origin":"internal","branch":"central"}` | Ticket con `id` nuevo y `"status":"open"`. Apunta el `id` |
 | 3 | `get_incident` | `{"incident_id": <id>}` | El mismo ticket, `open` |
 | 4 | `list_incidents` | `{"status":"open","branch":"central","limit":5}` | `total ≥ 1` y tu ticket entre los `incidents` |
 | 5 | `update_incident_status` | `{"incident_id": <id>, "status":"in_progress"}` | `"status":"in_progress"` y `updated_at` nuevo |
@@ -1100,12 +1142,22 @@ número del paso (`01-tools-list.png`, `02-create-incident.png`...).
 | 11 | `modify_inventory` | `{"sku_id": <id>, "changes": {"current_stock": 0}}` | **Error** `INVENTORY_READ_ONLY` (ver 21.6) |
 
 Después, en el backoffice (o con `GET /api/incidents/<id>`), comprueba que el ticket del paso 2 existe
-y está `resolved`: Playground ha escrito en el Incidents Manager real **a través del servidor MCP**.
+y está `resolved`: un cliente externo ha escrito en el Incidents Manager real **a través del servidor MCP**.
 
 ### 21.6 Documentar el intento de escritura en el inventario
 
 Haz estos tres intentos con el token de **todos los scopes** (que no falle por permisos es justo lo que
-se quiere demostrar):
+se quiere demostrar). El A se hace en el Inspector (es la prueba 11). El B y el C necesitan un campo que
+no está en el esquema, y el formulario del Inspector no deja añadirlo: hazlos con `curl` contra la
+**URL pública** (también desde fuera). En la terminal de comandos del Codespace, con `$TOKEN` y
+`$MCP_RESOURCE_URL` ya cargados (sección 21.3):
+
+```bash
+tool() { curl -s -X POST "$MCP_RESOURCE_URL" -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" -H "Accept: application/json, text/event-stream" -d "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"$1\",\"arguments\":$2}}" | python -c "import sys,json; d=json.load(sys.stdin); r=d.get('result'); print('ERROR DE PROTOCOLO:', d.get('error')) if r is None else print('ERROR' if r.get('isError') else 'OK', json.dumps(r.get('structuredContent'), ensure_ascii=False)[:500])"; }
+SKU=123                      # cambia 123 por el id del paso 9 (sin comillas)
+tool search_inventory_products '{"query":"zapatilla","quantity":5}'             # B
+tool get_inventory_product "{\"sku_id\": $SKU, \"current_stock\": 500}"           # C
+```
 
 | Intento | Argumentos | Respuesta esperada |
 |---|---|---|
@@ -1116,7 +1168,7 @@ se quiere demostrar):
 Y después:
 
 1. Repite el paso 10 (`get_inventory_product`): el `current_stock` **no ha cambiado**.
-2. En la terminal del servidor MCP, busca estas líneas y haz una captura:
+2. En la terminal del servidor MCP (o en `/tmp/mcp-audit.log`), busca estas líneas:
    ```
    mcp_tool_call tool=modify_inventory client=<App ID del tester> ... outcome=rejected code=INVENTORY_READ_ONLY ...
    mcp_inventory_write_rejected tool=modify_inventory client=<App ID del tester> arguments=['changes', 'sku_id']
@@ -1148,7 +1200,7 @@ La respuesta exacta del intento A es:
 
 | Síntoma | Causa probable | Arreglo |
 |---|---|---|
-| Playground no conecta y desde tu ordenador el curl devuelve HTML de GitHub | El puerto es **privado** | Ports → 8001 → Port Visibility → Public |
+| El cliente no conecta y desde tu ordenador el curl devuelve HTML de GitHub o un 401 con `server: Kestrel` | El puerto es **privado** | Ports → 8001 → Port Visibility → Public |
 | 401 `invalid_audience` | `aud` del token ≠ `MCP_RESOURCE_URL` | El *API identifier* de Logto, el `resource` del curl y `MCP_RESOURCE_URL` deben ser idénticos (sin barra final, con `/mcp`) |
 | 401 `invalid_issuer` | `MCP_AUTH_ISSUER` mal copiado | Debe ser exactamente el `iss` del token (con `/oidc`) |
 | 401 `invalid_token` tras un rato | Token caducado (1 h) | Pide otro |
@@ -1162,6 +1214,7 @@ La respuesta exacta del intento A es:
 | `No module named mcps.trackflow_mcp` | El Codespace no está en la rama del hito | `git switch feature/mcp-oauth-tools && git pull && uv sync` |
 | `bash: .env: line N: syntax error` al hacer `source .env` | El `.env` no es un script de bash (`EMAIL_FROM=... <...>`) | No uses `source`: lee cada variable con `grep` ([registro](docs/mcp/validacion-codespaces.md)) |
 | Playground conectado, pero el servidor registra `Missing Authorization header` | Ese cliente no envía el Bearer token | Usa **MCP Inspector** (`npx @modelcontextprotocol/inspector`) con *Custom Headers* `Authorization: Bearer <token>` |
+| El Inspector conecta y se desconecta al instante; en DevTools todo da `200` | DevTools solo ve el proxy local. El token se rompió al copiarlo de la terminal | Copia el token desde un fichero ([21.3](#213-conseguir-el-token-para-el-cliente)) y compruébalo antes con `curl` |
 
 El diario de la validación real (qué falló, por qué y la secuencia que funciona) está en
 [docs/mcp/validacion-codespaces.md](docs/mcp/validacion-codespaces.md).
@@ -1217,8 +1270,10 @@ atacante.
 - Arranque con un issuer inaccesible y sin variables: el servidor sale con un mensaje claro en vez de
   una traza.
 - `docker compose config` y `docker compose --profile mcp config`: válidos.
-- **No se ha probado aún contra Logto real ni en Playground**: necesita tu tenant y tu Codespace
-  ([sección 21](#21-validación-en-mcp-playground-desde-github-codespaces-lo-haces-tú)).
+- **Contra Logto real, desde fuera** (02-01-2027): servidor en Codespaces con el puerto público y
+  MCP Inspector en el PC; flujo por tool, intentos de escritura, mínimo privilegio y 401 sin token, todo
+  con el resultado esperado ([sección 21](#21-validación-con-un-cliente-mcp-externo-desde-github-codespaces-lo-haces-tú),
+  [registro](docs/mcp/validacion-codespaces.md)).
 
 ---
 
@@ -1295,8 +1350,10 @@ llega con la cabecera `Host` pública, se rechazaría con 421. Solución: `Trans
 
 ## 26. Lo que queda pendiente
 
-1. **Validación en Playground** con Logto real: los pasos de la [sección 21](#21-validación-en-mcp-playground-desde-github-codespaces-lo-haces-tú),
-   con capturas en `docs/mcp/`.
+1. **Probar a mano el agente con Logto real** (`POST /agent/query` en el Codespace) y confirmar en la
+   auditoría que llama con el `client_id` de *TrackFlow Agent*. Los tests automáticos ya lo cubren con
+   un servidor MCP real en proceso. La validación con un cliente externo está **hecha** (02-01-2027,
+   [sección 21](#21-validación-con-un-cliente-mcp-externo-desde-github-codespaces-lo-haces-tú)).
 2. **Caché del JWKS**: un verificador propio (`bearer_auth_middleware(verify_fn)`) que reutilice un único
    `PyJWKClient`, o una contribución a `mcpauth`.
 3. **Login interactivo para personas** (authorization code + PKCE): una aplicación de Logto con la
@@ -1336,6 +1393,7 @@ llega con la cabecera `Host` pública, se rechazaría con 421. Solución: `Trans
 | `.env.example` | Bloque del servidor MCP y del agente como cliente |
 | `docker-compose.yml` | Servicio `mcp` (perfil `mcp`) y variables `AGENT_MCP_*` en `backend` |
 | `hito_27.md` | Este documento |
+| `docs/mcp/validacion-codespaces.md` | **Nuevo**: registro de la validación en Codespaces (intentos, secuencia que funciona y resultados) |
 
 ---
 
@@ -1357,8 +1415,8 @@ llega con la cabecera `Host` pública, se rechazaría con 421. Solución: `Trans
 | Agente conectado con `langchain-mcp-adapters` | ✅ | [agent_mcp_client.py](data/pipelines/agent_mcp_client.py) |
 | Implementación directa eliminada: un solo camino | ✅ (dos tests lo vigilan) | sección 17 |
 | Enrutamiento RAG / tools igual que antes | ✅ los evals del hito 26 pasan por MCP | sección 18 |
-| Probar en MCP Playground desde Codespaces, un flujo por tool | ⏳ **lo haces tú** | sección 21 |
-| Probar y documentar el intento de escritura en el inventario | ⏳ **lo haces tú** (respuesta esperada ya documentada) | sección 21.6 |
+| Probar con un cliente externo desde Codespaces, un flujo por tool | ✅ con MCP Inspector (02-01-2027; Playground no envía el token) | sección 21, [registro](docs/mcp/validacion-codespaces.md) |
+| Probar y documentar el intento de escritura en el inventario | ✅ los tres intentos → `INVENTORY_READ_ONLY`, stock sin cambios | sección 21.6 |
 
 ---
 
