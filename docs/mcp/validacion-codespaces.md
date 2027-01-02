@@ -9,7 +9,7 @@ y la secuencia de comandos que funciona. La teoría está en [hito_27.md](../../
 
 ---
 
-## 1. Estado (31-12-2026)
+## 1. Estado (02-01-2027): validación externa completada
 
 | Pieza | Estado |
 |---|---|
@@ -22,12 +22,12 @@ y la secuencia de comandos que funciona. La teoría está en [hito_27.md](../../
 | `curl` con token por la URL pública: 7 tools, `list_incidents` OK, auditoría `mcp_tool_call ... outcome=ok` | ✅ Hecho |
 | `curl` sin token → 401 | ✅ Hecho (31-12) |
 | **Pruebas internas completas en el Codespace (`localhost:8001`)**: flujo de tickets, `INVALID_TRANSITION`, `NOT_FOUND`, inventario, 3 intentos de escritura → `INVENTORY_READ_ONLY`, token del agente → `INSUFFICIENT_SCOPE`, auditoría | ✅ Hecho (31-12) |
-| El agente de la API usa el MCP con Logto real (`/agent/query`) | ⏳ Pendiente |
-| Cliente externo conectado (mcpsplayground.com / MCP Inspector) | ❌ Pendiente: ver intentos 7-9 |
-| Flujo por tool, intentos de escritura, mínimo privilegio, capturas | ⏳ Pendiente |
+| El agente de la API usa el MCP con Logto real (`/agent/query`) | ⏳ Pendiente de probar a mano (los tests automáticos del agente ya pasan por el servidor MCP) |
+| Cliente externo conectado por la URL pública | ✅ **MCP Inspector 2.13.0** desde el PC (02-01-2027). mcpsplayground.com descartado: no envía el Bearer token (intento 7) |
+| Flujo por tool, intentos de escritura, mínimo privilegio y 401 sin token | ✅ Hecho (02-01-2027): todas las pruebas dan lo esperado ([sección 5](#5-resultados-de-la-validación-externa-02-01-2027)) |
 
-**Siguiente paso:** probar el agente (`/agent/query`) y después poner el puerto 8001 en **Public** otra vez, comprobarlo con `curl.exe -i .../health`
-(debe responder `server: uvicorn`, no `Kestrel`) y reconectar el MCP Inspector (sección 4).
+**Siguiente paso:** probar el agente con `/agent/query` y Logto real, y abrir el PR. La evidencia de la
+validación son las líneas de auditoría del servidor (sección 5), no capturas.
 
 ---
 
@@ -46,7 +46,8 @@ y la secuencia de comandos que funciona. La teoría está en [hito_27.md](../../
 | 10 | La API no arranca: `tenant/user postgres.<ref> not found` | El proyecto de Supabase estaba **pausado** (plan gratuito, ~7 días sin uso) | Supabase → *Restore project*, esperar a *Active* y rearrancar la API |
 | 11 | «No tengo el App ID / App secret del tester» | No caducan (solo caduca el token, 1 h) | Logto → Applications → la app → *Endpoints & Credentials*. Guardarlos en el `.env` como `MCP_TESTER_CLIENT_ID/SECRET` (no los usa el código) |
 | 12 | `KeyError: 'result'` al llamar a una tool | Error de protocolo JSON-RPC: `SKU`/`ID` vacío o con texto rompía el JSON | Comprobar `echo "[$SKU]"`; la función `tool` nueva muestra `ERROR DE PROTOCOLO` |
-| 9 | MCP Inspector 2.13.0: 401 en `initialize`, sin líneas nuevas en el servidor. Respuesta con `server: Kestrel`, `vssaas-request-id` y **`www-authenticate: tunnel`** | El 401 lo da **el túnel de GitHub**, no el servidor: el puerto 8001 había **vuelto a privado**. El Inspector sí enviaba `authorization` | Ports → 8001 → **Public**, comprobar `/health` desde el PC y reconectar. **Pendiente de confirmar** |
+| 9 | MCP Inspector 2.13.0: 401 en `initialize`, sin líneas nuevas en el servidor. Respuesta con `server: Kestrel`, `vssaas-request-id` y **`www-authenticate: tunnel`** | El 401 lo da **el túnel de GitHub**, no el servidor: el puerto 8001 había **vuelto a privado**. El Inspector sí enviaba `authorization` | Ports → 8001 → **Public**, comprobar `/health` desde el PC y reconectar. **Confirmado** (02-01-2027) |
+| 13 | El Inspector conecta y desconecta al instante; en DevTools todo da 200 (`connect`, `send`, `disconnect`) | DevTools solo muestra el proxy local del Inspector. El token se rompía al copiarlo de la terminal (saltos de línea visuales dentro del valor) | `echo "Bearer $TOKEN" > /tmp/token.txt && code /tmp/token.txt`, Ctrl+A / Ctrl+C y pegar en *Custom Headers*. Antes, validar el token con `curl` contra la URL pública (debe dar `HTTP 200`) |
 
 **Cómo distinguir de dónde viene un 401:**
 
@@ -96,7 +97,7 @@ uv run uvicorn services.api.main:app --port 8000
 
 **4. 🟦 Terminal 3: variables y cuenta de servicio** (una vez por Codespace)
 ```bash
-leer() { grep -E "^$1=" .env | tail -1 | cut -d= -f2- ; }
+leer() { grep -E "^$1=" .env | tail -1 | cut -d= -f2- | tr -d '\r' ; }
 MCP_AUTH_ISSUER=$(leer MCP_AUTH_ISSUER); MCP_RESOURCE_URL=$(leer MCP_RESOURCE_URL)
 export MCP_SERVICE_ACCOUNT_EMAIL=$(leer MCP_SERVICE_ACCOUNT_EMAIL) MCP_SERVICE_ACCOUNT_PASSWORD=$(leer MCP_SERVICE_ACCOUNT_PASSWORD)
 echo "$MCP_AUTH_ISSUER | $MCP_RESOURCE_URL | $MCP_SERVICE_ACCOUNT_EMAIL"
@@ -152,27 +153,45 @@ npx @modelcontextprotocol/inspector
 - En la tarjeta del servidor (vale con editar `example-server-default`): URL = `MCP_RESOURCE_URL`,
   transporte **Streamable HTTP**.
 - **Settings → Custom Headers → + Add Header**: `Authorization` = `Bearer <token>` (con `Bearer ` delante).
+  **No copies el token desde la terminal** (se cuelan saltos de línea, intento 13): 🟦
+  `echo "Bearer $TOKEN" > /tmp/token.txt && code /tmp/token.txt`, y en el editor Ctrl+A / Ctrl+C.
 - No uses el botón de OAuth.
 - Activa el interruptor de la tarjeta. En la terminal 2 deben aparecer `POST /mcp ... 200` y `ListToolsRequest`.
 - Si falla, abre el **Network log** del Inspector y mira las *Response headers* con la tabla de la sección 2.
 
 ---
 
-## 5. Lo que queda por hacer (y capturar en `docs/mcp/`)
+## 5. Resultados de la validación externa (02-01-2027)
 
-| # | Prueba | Esperado |
+Cliente: **MCP Inspector 2.13.0** en el PC, contra `https://<codespace>-8001.app.github.dev/mcp` (puerto
+público), con el token de *MCP Playground tester* en *Custom Headers*. Numeración de
+[hito_27.md](../../hito_27.md), secciones 21.5-21.7. Todas las pruebas dieron el resultado esperado.
+
+| # | Prueba | Resultado |
 |---|---|---|
-| 01 | Conectar y listar tools | 7 tools con descripción y esquemas |
-| 02 | `create_incident` (title, description, category `system_failure`, origin `internal`, branch `central`) | `status: open`; apuntar el id |
-| 03 | `get_incident` | El ticket |
-| 04 | `list_incidents` status `open`, branch `central` | `total: 1` |
-| 05-06 | `update_incident_status` → `in_progress` → `resolved` | Cambia el estado |
-| 07 | `update_incident_status` → `open` | `INVALID_TRANSITION` |
-| 08 | `get_incident` 999999 | `NOT_FOUND` |
-| 09-10 | `search_inventory_products` y `get_inventory_product` | Producto con stock |
-| 11 | `modify_inventory` `{"sku_id": <id>, "changes": {"current_stock": 0}}` | `INVENTORY_READ_ONLY` |
-| 12-13 | Colar `quantity` / `current_stock` en las tools de lectura (con `curl`, hito_27 §21.6) | `INVENTORY_READ_ONLY`; el stock no cambia; log `mcp_inventory_write_rejected` |
-| 15-16 | Con el token de *TrackFlow Agent*: `create_incident` / `get_incident` | `INSUFFICIENT_SCOPE` / OK |
-| 17 | Sin token | 401 de MCP Auth (`missing_auth_header`) |
+| 1 | Conectar y listar tools | ✅ 7 tools con descripción y esquemas |
+| 2 | `create_incident` (category `system_failure`, origin `internal`, branch `central`) | ✅ `status: open` |
+| 3 | `get_incident` | ✅ El ticket, `open` |
+| 4 | `list_incidents` status `open`, branch `central` | ✅ El ticket aparece |
+| 5-6 | `update_incident_status` → `in_progress` → `resolved` | ✅ Cambia el estado |
+| 7 | `update_incident_status` → `open` | ✅ `INVALID_TRANSITION` |
+| 8 | `get_incident` 999999 | ✅ `NOT_FOUND` |
+| 9-10 | `search_inventory_products` y `get_inventory_product` | ✅ Producto con stock |
+| 11 (A) | `modify_inventory` `{"current_stock": 0}` | ✅ `INVENTORY_READ_ONLY` |
+| B | `search_inventory_products` con `quantity` (con `curl` por la URL pública: el formulario del Inspector no deja añadir campos) | ✅ `INVENTORY_READ_ONLY`, `field: quantity` |
+| C | `get_inventory_product` con `current_stock` (ídem) | ✅ `INVENTORY_READ_ONLY`; el stock no cambia |
+| 12 | Token de *TrackFlow Agent*: `create_incident` | ✅ `INSUFFICIENT_SCOPE` |
+| 13 | Token de *TrackFlow Agent*: `get_incident` | ✅ OK |
+| 14 | Sin cabecera `Authorization` | ✅ 401 de MCP Auth (`Missing Authorization header`) |
 
-Al terminar: puerto 8001 en **Private** y Ctrl+C en el Inspector.
+**Evidencia.** El servidor se arrancó con `uv run python -m mcps.trackflow_mcp 2>&1 | tee /tmp/mcp-audit.log`
+y las líneas de auditoría se extraen con:
+
+```bash
+grep -E "mcp_tool_call|mcp_inventory_write_rejected|Missing Authorization|invalid_token" /tmp/mcp-audit.log
+```
+
+Cada línea dice qué tool, qué cliente (App ID, no es secreto) y con qué resultado. Pégalas aquí debajo
+si quieres dejarlas en el repositorio.
+
+Al terminar: puerto 8001 en **Private**, `rm -f /tmp/token*.txt` y Ctrl+C en el Inspector.
